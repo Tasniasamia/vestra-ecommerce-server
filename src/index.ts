@@ -1,7 +1,11 @@
 import app from "./app";
 import { env } from "./config/env";
 import { verifyDatabaseConnection } from "./config/db";
+import { CurrencyModel } from "./models/currency.model";
+import { FaqModel } from "./models/faq.model";
+import { LanguageModel } from "./models/language.model";
 import { MediaModel } from "./models/media.model";
+import { TranslationModel } from "./models/translation.model";
 import { UserModel } from "./models/user.model";
 
 async function start() {
@@ -9,6 +13,13 @@ async function start() {
     await verifyDatabaseConnection();
     await UserModel.ensureProfileColumns();
     await MediaModel.ensureTable();
+    await LanguageModel.ensureTable();
+    await LanguageModel.seedDefaults();
+    await CurrencyModel.ensureTable();
+    await CurrencyModel.seedDefaults();
+    await TranslationModel.ensureTable();
+    await TranslationModel.seedDefaults();
+    await FaqModel.ensureTable();
     app.listen(env.PORT, () => {
       console.log(`VESTRA API running on http://localhost:${env.PORT}/api/v1`);
     });
