@@ -38,3 +38,14 @@ export function verifyAccessToken(token: string): JwtPayload {
 export function verifyRefreshToken(token: string): JwtPayload {
   return jwt.verify(token, env.JWT_REFRESH_SECRET) as JwtPayload;
 }
+
+/** Extract exact expiration metadata from a signed JWT so frontend timers match backend expiry. */
+export function getTokenExpiryMeta(token: string): { expiresIn: number; expiresAt: string } {
+  const decoded = jwt.decode(token) as { exp?: number } | null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expSec = decoded?.exp ?? nowSec;
+  return {
+    expiresIn: Math.max(0, expSec - nowSec),
+    expiresAt: new Date(expSec * 1000).toISOString(),
+  };
+}

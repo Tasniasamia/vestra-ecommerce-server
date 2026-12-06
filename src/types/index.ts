@@ -1,6 +1,6 @@
-export type UserRole = "customer" | "employee" | "admin" | "super_admin";
+export type UserRole = "customer" | "employee" | "admin";
 
-export type OtpPurpose = "register" | "login_2fa" | "password_reset";
+export type OtpPurpose = "register" | "password_reset";
 
 export type PermissionModule =
   | "products"
@@ -23,6 +23,11 @@ export interface UserRecord {
   password_hash: string;
   phone: string | null;
   avatar_url: string | null;
+  address: string | null;
+  city: string | null;
+  state: string | null;
+  zip_code: string | null;
+  country: string | null;
   role: UserRole;
   is_verified: boolean;
   two_factor_enabled: boolean;
@@ -38,6 +43,11 @@ export interface SafeUser {
   email: string;
   phone: string | null;
   avatar_url: string | null;
+  address: string | null;
+  city: string | null;
+  state: string | null;
+  zip_code: string | null;
+  country: string | null;
   role: UserRole;
   is_verified: boolean;
   two_factor_enabled: boolean;

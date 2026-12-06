@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { pool } from "../config/db";
 import authRoutes from "./auth.routes";
+import mediaRoutes from "./media.routes";
 
 const router = Router();
 
@@ -23,5 +24,6 @@ router.get("/health", async (_req, res) => {
 });
 
 router.use("/auth", authRoutes);
+router.use("/media", mediaRoutes);
 
 export default router;

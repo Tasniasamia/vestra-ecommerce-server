@@ -8,6 +8,11 @@ export function toSafeUser(u: UserRecord): SafeUser {
     email: u.email,
     phone: u.phone,
     avatar_url: u.avatar_url,
+    address: u.address ?? null,
+    city: u.city ?? null,
+    state: u.state ?? null,
+    zip_code: u.zip_code ?? null,
+    country: u.country ?? null,
     role: u.role,
     is_verified: u.is_verified,
     two_factor_enabled: u.two_factor_enabled,
@@ -18,6 +23,15 @@ export function toSafeUser(u: UserRecord): SafeUser {
 }
 
 export const UserModel = {
+  async ensureProfileColumns(): Promise<void> {
+    await query(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS address TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS state VARCHAR(120);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS zip_code VARCHAR(32);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS country VARCHAR(120);
+    `);
+  },
   async findByEmail(email: string): Promise<UserRecord | null> {
     const { rows } = await query<UserRecord>(
       "SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
@@ -80,5 +94,163 @@ export const UserModel = {
       [userId, enabled],
     );
     return rows[0];
+  },
+
+  async updateProfile(
+    userId: string,
+    input: {
+      fullName?: string;
+      phone?: string | null;
+      avatarUrl?: string | null;
+      address?: string | null;
+      city?: string | null;
+      state?: string | null;
+      zipCode?: string | null;
+      country?: string | null;
+    },
+  ): Promise<UserRecord | null> {
+    const fields: string[] = [];
+    const values: unknown[] = [userId];
+    let idx = 2;
+
+    if (input.fullName !== undefined) {
+      fields.push(`full_name = $${idx++}`);
+      values.push(input.fullName);
+    }
+    if (input.phone !== undefined) {
+      fields.push(`phone = $${idx++}`);
+      values.push(input.phone);
+    }
+    if (input.avatarUrl !== undefined) {
+      fields.push(`avatar_url = $${idx++}`);
+      values.push(input.avatarUrl);
+    }
+    if (input.address !== undefined) {
+      fields.push(`address = $${idx++}`);
+      values.push(input.address);
+    }
+    if (input.city !== undefined) {
+      fields.push(`city = $${idx++}`);
+      values.push(input.city);
+    }
+    if (input.state !== undefined) {
+      fields.push(`state = $${idx++}`);
+      values.push(input.state);
+    }
+    if (input.zipCode !== undefined) {
+      fields.push(`zip_code = $${idx++}`);
+      values.push(input.zipCode);
+    }
+    if (input.country !== undefined) {
+      fields.push(`country = $${idx++}`);
+      values.push(input.country);
+    }
+
+    if (fields.length === 0) {
+      return this.findById(userId);
+    }
+
+    fields.push("updated_at = NOW()");
+    const { rows } = await query<UserRecord>(
+      `UPDATE users SET ${fields.join(", ")} WHERE id = $1 RETURNING *`,
+      values,
+    );
+    return rows[0] ?? null;
+  },
+
+  async listAll(filters: {
+    role?: UserRole;
+    search?: string;
+    page: number;
+    limit: number;
+  }): Promise<{ users: UserRecord[]; total: number }> {
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+    let idx = 1;
+
+    if (filters.role) {
+      conditions.push(`role = $${idx++}`);
+      values.push(filters.role);
+    }
+    if (filters.search) {
+      conditions.push(`(LOWER(full_name) LIKE LOWER($${idx}) OR LOWER(email) LIKE LOWER($${idx}))`);
+      values.push(`%${filters.search}%`);
+      idx++;
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const offset = (filters.page - 1) * filters.limit;
+
+    const countResult = await query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM users ${where}`,
+      values,
+    );
+    const total = Number(countResult.rows[0]?.count ?? 0);
+
+    const { rows } = await query<UserRecord>(
+      `SELECT * FROM users ${where}
+       ORDER BY created_at DESC
+       LIMIT $${idx++} OFFSET $${idx++}`,
+      [...values, filters.limit, offset],
+    );
+
+    return { users: rows, total };
+  },
+
+  async updateByAdmin(
+    userId: string,
+    input: {
+      fullName?: string;
+      phone?: string | null;
+      avatarUrl?: string | null;
+      role?: UserRole;
+      isActive?: boolean;
+      isVerified?: boolean;
+    },
+  ): Promise<UserRecord | null> {
+    const fields: string[] = [];
+    const values: unknown[] = [userId];
+    let idx = 2;
+
+    if (input.fullName !== undefined) {
+      fields.push(`full_name = $${idx++}`);
+      values.push(input.fullName);
+    }
+    if (input.phone !== undefined) {
+      fields.push(`phone = $${idx++}`);
+      values.push(input.phone);
+    }
+    if (input.avatarUrl !== undefined) {
+      fields.push(`avatar_url = $${idx++}`);
+      values.push(input.avatarUrl);
+    }
+    if (input.role !== undefined) {
+      fields.push(`role = $${idx++}`);
+      values.push(input.role);
+    }
+    if (input.isActive !== undefined) {
+      fields.push(`is_active = $${idx++}`);
+      values.push(input.isActive);
+    }
+    if (input.isVerified !== undefined) {
+      fields.push(`is_verified = $${idx++}`);
+      values.push(input.isVerified);
+    }
+
+    if (fields.length === 0) {
+      return this.findById(userId);
+    }
+
+    fields.push("updated_at = NOW()");
+    const { rows } = await query<UserRecord>(
+      `UPDATE users SET ${fields.join(", ")} WHERE id = $1 RETURNING *`,
+      values,
+    );
+    return rows[0] ?? null;
+  },
+
+  async deleteById(userId: string): Promise<boolean> {
+    const result = await query("DELETE FROM users WHERE id = $1", [userId]);
+    return (result.rowCount ?? 0) > 0;
   },
 };

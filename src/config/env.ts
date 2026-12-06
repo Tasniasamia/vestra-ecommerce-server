@@ -13,6 +13,7 @@ const envSchema = z.object({
   JWT_ACCESS_EXPIRES_IN: z.string().default("15m"),
   JWT_REFRESH_EXPIRES_IN: z.string().default("7d"),
   OTP_EXPIRES_MINUTES: z.coerce.number().int().min(1).max(60).default(10),
+  OTP_RESEND_COOLDOWN_SECONDS: z.coerce.number().int().min(10).max(600).default(120),
   SMTP_HOST: z.string().default("smtp.gmail.com"),
   SMTP_PORT: z.coerce.number().int().default(587),
   SMTP_SECURE: z
@@ -22,6 +23,9 @@ const envSchema = z.object({
   APP_USER: z.string().default(""),
   APP_PASSWORD: z.string().default(""),
   MAIL_FROM_NAME: z.string().default("VESTRA Atelier"),
+  CLOUDINARY_CLOUD_NAME: z.string().default(""),
+  CLOUDINARY_API_KEY: z.string().default(""),
+  CLOUDINARY_API_SECRET: z.string().default(""),
 });
 
 const parsed = envSchema.safeParse(process.env);

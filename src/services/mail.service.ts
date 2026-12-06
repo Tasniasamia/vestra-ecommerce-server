@@ -18,17 +18,16 @@ const transporter = hasSmtpCredentials
 
 const SUBJECT_MAP: Record<OtpPurpose, string> = {
   register: "Verify your VESTRA account — OTP Code",
-  login_2fa: "VESTRA Two-Step Verification Code",
   password_reset: "Reset your VESTRA password — OTP Code",
 };
 
 const HEADING_MAP: Record<OtpPurpose, string> = {
   register: "Verify Your Email",
-  login_2fa: "Two-Step Login Verification",
   password_reset: "Password Reset Code",
 };
 
 export async function sendOtpEmail(to: string, fullName: string, otp: string, purpose: OtpPurpose) {
+  const recipient = to.trim().toLowerCase();
   const subject = SUBJECT_MAP[purpose];
   const heading = HEADING_MAP[purpose];
   const html = `
@@ -52,7 +51,7 @@ export async function sendOtpEmail(to: string, fullName: string, otp: string, pu
   if (!transporter) {
     if (env.NODE_ENV === "development") {
       console.warn(
-        `[SMTP NOT CONFIGURED] Set APP_USER & APP_PASSWORD in server/.env. Dev OTP for ${to} (${purpose}): ${otp}`,
+        `[SMTP NOT CONFIGURED] Set APP_USER & APP_PASSWORD in server/.env. Dev OTP for ${recipient} (${purpose}): ${otp}`,
       );
       return;
     }
@@ -61,7 +60,7 @@ export async function sendOtpEmail(to: string, fullName: string, otp: string, pu
 
   await transporter.sendMail({
     from: `"${env.MAIL_FROM_NAME}" <${env.APP_USER}>`,
-    to,
+    to: recipient,
     subject,
     text: `VESTRA — ${heading}\n\nYour verification code is: ${otp}\nExpires in ${env.OTP_EXPIRES_MINUTES} minutes.`,
     html,

@@ -52,6 +52,18 @@ export const OtpModel = {
     return rows[0] ?? null;
   },
 
+  async findLatestByEmailAndPurpose(email: string, purpose: OtpPurpose): Promise<OtpRecord | null> {
+    const { rows } = await query<OtpRecord>(
+      `SELECT * FROM email_otps
+       WHERE LOWER(email) = LOWER($1)
+         AND purpose = $2
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [email, purpose],
+    );
+    return rows[0] ?? null;
+  },
+
   async incrementAttempts(id: string): Promise<void> {
     await query("UPDATE email_otps SET attempts = attempts + 1 WHERE id = $1", [id]);
   },

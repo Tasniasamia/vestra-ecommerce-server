@@ -33,7 +33,7 @@ export function requireRole(...roles: UserRole[]) {
 
 /**
  * HRM Module Permission Guard:
- * - admin / super_admin always pass
+ * - admin always passes
  * - employee must hold the granted CRUD flag in employee_permissions
  * - customer is denied
  */
@@ -41,7 +41,7 @@ export function requirePermission(moduleKey: PermissionModule, action: Permissio
   return async (req: Request, _res: Response, next: NextFunction) => {
     try {
       if (!req.user) return next(new AppError("Authentication required.", 401));
-      if (req.user.role === "super_admin" || req.user.role === "admin") return next();
+      if (req.user.role === "admin") return next();
       if (req.user.role !== "employee") {
         return next(new AppError("Forbidden: staff access required.", 403));
       }
