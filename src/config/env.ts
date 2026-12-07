@@ -26,6 +26,12 @@ const envSchema = z.object({
   CLOUDINARY_CLOUD_NAME: z.string().default(""),
   CLOUDINARY_API_KEY: z.string().default(""),
   CLOUDINARY_API_SECRET: z.string().default(""),
+  AI_VISION_PROVIDER: z.enum(["none", "gemini", "openai"]).default("gemini"),
+  AI_VISION_MODEL: z.string().default("gemini-flash-lite-latest"),
+  AI_IMAGE_EDIT_PROVIDER: z.enum(["none", "gemini", "openai"]).default("gemini"),
+  AI_IMAGE_EDIT_MODEL: z.string().default("gemini-3.1-flash-image"),
+  GEMINI_API_KEY: z.string().default(""),
+  OPENAI_API_KEY: z.string().default(""),
 });
 
 const parsed = envSchema.safeParse(process.env);

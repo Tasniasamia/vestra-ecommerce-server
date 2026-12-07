@@ -1,10 +1,19 @@
 import app from "./app";
 import { env } from "./config/env";
 import { verifyDatabaseConnection } from "./config/db";
+import { CategoryModel } from "./models/category.model";
 import { CurrencyModel } from "./models/currency.model";
 import { FaqModel } from "./models/faq.model";
+import { ImageComplianceModel } from "./models/image-compliance.model";
+import { ImageStandardModel } from "./models/image-standard.model";
 import { LanguageModel } from "./models/language.model";
+import { LookModel } from "./models/look.model";
 import { MediaModel } from "./models/media.model";
+import { PaymentMethodModel } from "./models/payment-method.model";
+import { ProductCommentModel } from "./models/product-comment.model";
+import { ProductLikeModel } from "./models/product-like.model";
+import { ProductModel } from "./models/product.model";
+import { SiteSettingsModel } from "./models/site-settings.model";
 import { TranslationModel } from "./models/translation.model";
 import { UserModel } from "./models/user.model";
 
@@ -20,6 +29,16 @@ async function start() {
     await TranslationModel.ensureTable();
     await TranslationModel.seedDefaults();
     await FaqModel.ensureTable();
+    await PaymentMethodModel.ensureTable();
+    await SiteSettingsModel.ensureTable();
+    await CategoryModel.ensureTable();
+    await ProductModel.ensureTable();
+    await LookModel.ensureTable();
+    await ProductLikeModel.ensureTable();
+    await ProductCommentModel.ensureTable();
+    await ImageStandardModel.ensureTable();
+    await ImageStandardModel.seedDefaults();
+    await ImageComplianceModel.ensureTable();
     app.listen(env.PORT, () => {
       console.log(`VESTRA API running on http://localhost:${env.PORT}/api/v1`);
     });

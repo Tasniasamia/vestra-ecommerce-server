@@ -20,6 +20,20 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction) {
   }
 }
 
+/** Attach req.user if a valid Bearer token is present, otherwise continue as guest. */
+export function optionalAuth(req: Request, _res: Response, next: NextFunction) {
+  const header = req.headers.authorization;
+  if (header && header.startsWith("Bearer ")) {
+    const token = header.slice(7).trim();
+    try {
+      req.user = verifyAccessToken(token);
+    } catch {
+      /* ignore invalid/expired token on public read */
+    }
+  }
+  return next();
+}
+
 /** Require one of the allowed roles. */
 export function requireRole(...roles: UserRole[]) {
   return (req: Request, _res: Response, next: NextFunction) => {
