@@ -1,0 +1,309 @@
+import { query } from "../config/db";
+import type { LocalizedString } from "./translation.model";
+import type { PaymentMethodCode } from "./payment-method.model";
+
+export type OrderStatus =
+  | "pending"
+  | "awaiting_payment"
+  | "paid"
+  | "failed"
+  | "cancelled"
+  | "shipped"
+  | "completed";
+
+export type PaymentStatus = "pending" | "success" | "failed" | "cancelled";
+
+export interface OrderItemRecord {
+  id: number;
+  order_id: number;
+  product_id: number;
+  product_slug: string;
+  product_name: LocalizedString;
+  thumbnail_url: string;
+  variant_id: string;
+  size: string;
+  color: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+}
+
+export interface OrderRecord {
+  id: number;
+  order_number: string;
+  user_id: string;
+  status: OrderStatus;
+  payment_status: PaymentStatus;
+  payment_method_code: PaymentMethodCode | string;
+  payment_method_id: number | null;
+  currency: string;
+  subtotal: number;
+  shipping_fee: number;
+  total: number;
+  customer_name: string;
+  customer_email: string;
+  customer_phone: string;
+  shipping_address: string;
+  shipping_city: string;
+  shipping_state: string;
+  shipping_zip: string;
+  shipping_country: string;
+  notes: string;
+  transaction_id: string | null;
+  gateway_session_id: string | null;
+  checkout_url: string | null;
+  paid_at: string | null;
+  created_at: string;
+  updated_at: string;
+  items?: OrderItemRecord[];
+}
+
+function genOrderNumber(): string {
+  const t = Date.now().toString(36).toUpperCase();
+  const r = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `VST-${t}-${r}`;
+}
+
+export const OrderModel = {
+  async ensureTable(): Promise<void> {
+    await query(`
+      CREATE TABLE IF NOT EXISTS orders (
+        id                   BIGSERIAL PRIMARY KEY,
+        order_number         VARCHAR(40) NOT NULL UNIQUE,
+        user_id              UUID NOT NULL,
+        status               VARCHAR(32) NOT NULL DEFAULT 'pending',
+        payment_status       VARCHAR(32) NOT NULL DEFAULT 'pending',
+        payment_method_code  VARCHAR(32) NOT NULL DEFAULT '',
+        payment_method_id    BIGINT,
+        currency             VARCHAR(10) NOT NULL DEFAULT 'USD',
+        subtotal             DOUBLE PRECISION NOT NULL DEFAULT 0,
+        shipping_fee         DOUBLE PRECISION NOT NULL DEFAULT 0,
+        total                DOUBLE PRECISION NOT NULL DEFAULT 0,
+        customer_name        VARCHAR(160) NOT NULL DEFAULT '',
+        customer_email       VARCHAR(200) NOT NULL DEFAULT '',
+        customer_phone       VARCHAR(40) NOT NULL DEFAULT '',
+        shipping_address     TEXT NOT NULL DEFAULT '',
+        shipping_city        VARCHAR(80) NOT NULL DEFAULT '',
+        shipping_state       VARCHAR(80) NOT NULL DEFAULT '',
+        shipping_zip         VARCHAR(30) NOT NULL DEFAULT '',
+        shipping_country     VARCHAR(80) NOT NULL DEFAULT '',
+        notes                TEXT NOT NULL DEFAULT '',
+        transaction_id       VARCHAR(80),
+        gateway_session_id   VARCHAR(255),
+        checkout_url         TEXT,
+        paid_at              TIMESTAMPTZ,
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS order_items (
+        id             BIGSERIAL PRIMARY KEY,
+        order_id       BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        product_id     BIGINT NOT NULL,
+        product_slug   VARCHAR(160) NOT NULL DEFAULT '',
+        product_name   JSONB NOT NULL DEFAULT '{}'::jsonb,
+        thumbnail_url  TEXT NOT NULL DEFAULT '',
+        variant_id     VARCHAR(80) NOT NULL DEFAULT '',
+        size           VARCHAR(40) NOT NULL DEFAULT '',
+        color          VARCHAR(40) NOT NULL DEFAULT '',
+        quantity       INT NOT NULL DEFAULT 1,
+        unit_price     DOUBLE PRECISION NOT NULL DEFAULT 0,
+        line_total     DOUBLE PRECISION NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+      CREATE INDEX IF NOT EXISTS idx_orders_number ON orders(order_number);
+      CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+    `);
+  },
+
+  async createFromCart(input: {
+    userId: string;
+    items: Array<{
+      productId: number;
+      productSlug: string;
+      productName: LocalizedString;
+      thumbnailUrl: string;
+      variantId: string;
+      size: string;
+      color: string;
+      quantity: number;
+      unitPrice: number;
+    }>;
+    paymentMethodCode: string;
+    paymentMethodId?: number | null;
+    currency?: string;
+    shippingFee?: number;
+    customerName: string;
+    customerEmail: string;
+    customerPhone?: string;
+    shippingAddress?: string;
+    shippingCity?: string;
+    shippingState?: string;
+    shippingZip?: string;
+    shippingCountry?: string;
+    notes?: string;
+  }): Promise<OrderRecord> {
+    const subtotal = input.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0);
+    const shipping = input.shippingFee ?? 0;
+    const total = subtotal + shipping;
+    const orderNumber = genOrderNumber();
+
+    const { rows } = await query<OrderRecord>(
+      `INSERT INTO orders (
+        order_number, user_id, status, payment_status,
+        payment_method_code, payment_method_id, currency,
+        subtotal, shipping_fee, total,
+        customer_name, customer_email, customer_phone,
+        shipping_address, shipping_city, shipping_state, shipping_zip, shipping_country,
+        notes
+      ) VALUES (
+        $1,$2,'awaiting_payment','pending',
+        $3,$4,$5,
+        $6,$7,$8,
+        $9,$10,$11,
+        $12,$13,$14,$15,$16,
+        $17
+      ) RETURNING *`,
+      [
+        orderNumber,
+        input.userId,
+        input.paymentMethodCode,
+        input.paymentMethodId ?? null,
+        input.currency ?? "USD",
+        subtotal,
+        shipping,
+        total,
+        input.customerName,
+        input.customerEmail,
+        input.customerPhone ?? "",
+        input.shippingAddress ?? "",
+        input.shippingCity ?? "",
+        input.shippingState ?? "",
+        input.shippingZip ?? "",
+        input.shippingCountry ?? "",
+        input.notes ?? "",
+      ],
+    );
+
+    const order = rows[0];
+    for (const item of input.items) {
+      await query(
+        `INSERT INTO order_items (
+          order_id, product_id, product_slug, product_name, thumbnail_url,
+          variant_id, size, color, quantity, unit_price, line_total
+        ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11)`,
+        [
+          order.id,
+          item.productId,
+          item.productSlug,
+          JSON.stringify(item.productName ?? {}),
+          item.thumbnailUrl,
+          item.variantId,
+          item.size,
+          item.color,
+          item.quantity,
+          item.unitPrice,
+          item.unitPrice * item.quantity,
+        ],
+      );
+    }
+
+    return this.findById(Number(order.id), true) as Promise<OrderRecord>;
+  },
+
+  async findById(id: number, withItems = false): Promise<OrderRecord | null> {
+    const { rows } = await query<OrderRecord>("SELECT * FROM orders WHERE id = $1 LIMIT 1", [id]);
+    if (!rows[0]) return null;
+    const order = {
+      ...rows[0],
+      id: Number(rows[0].id),
+      subtotal: Number(rows[0].subtotal),
+      shipping_fee: Number(rows[0].shipping_fee),
+      total: Number(rows[0].total),
+      payment_method_id:
+        rows[0].payment_method_id !== null ? Number(rows[0].payment_method_id) : null,
+    };
+    if (withItems) {
+      const items = await query<OrderItemRecord>(
+        "SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC",
+        [id],
+      );
+      order.items = items.rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+        order_id: Number(r.order_id),
+        product_id: Number(r.product_id),
+        quantity: Number(r.quantity),
+        unit_price: Number(r.unit_price),
+        line_total: Number(r.line_total),
+        product_name: r.product_name ?? {},
+      }));
+    }
+    return order;
+  },
+
+  async findByOrderNumber(orderNumber: string): Promise<OrderRecord | null> {
+    const { rows } = await query<OrderRecord>(
+      "SELECT * FROM orders WHERE order_number = $1 LIMIT 1",
+      [orderNumber],
+    );
+    if (!rows[0]) return null;
+    return this.findById(Number(rows[0].id), true);
+  },
+
+  async listByUser(userId: string): Promise<OrderRecord[]> {
+    const { rows } = await query<OrderRecord>(
+      `SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [userId],
+    );
+    return rows.map((r) => ({
+      ...r,
+      id: Number(r.id),
+      subtotal: Number(r.subtotal),
+      shipping_fee: Number(r.shipping_fee),
+      total: Number(r.total),
+    }));
+  },
+
+  async markPaid(
+    id: number,
+    meta?: { transactionId?: string; gatewaySessionId?: string },
+  ): Promise<OrderRecord | null> {
+    await query(
+      `UPDATE orders SET
+         status = 'paid',
+         payment_status = 'success',
+         transaction_id = COALESCE($2, transaction_id),
+         gateway_session_id = COALESCE($3, gateway_session_id),
+         paid_at = NOW(),
+         updated_at = NOW()
+       WHERE id = $1`,
+      [id, meta?.transactionId ?? null, meta?.gatewaySessionId ?? null],
+    );
+    return this.findById(id, true);
+  },
+
+  async markFailed(id: number, reason?: string): Promise<OrderRecord | null> {
+    await query(
+      `UPDATE orders SET
+         status = 'failed',
+         payment_status = 'failed',
+         notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
+         updated_at = NOW()
+       WHERE id = $1`,
+      [id, reason ?? ""],
+    );
+    return this.findById(id, true);
+  },
+
+  async setCheckoutUrl(
+    id: number,
+    checkoutUrl: string,
+    gatewaySessionId?: string,
+  ): Promise<void> {
+    await query(
+      `UPDATE orders SET checkout_url = $2, gateway_session_id = COALESCE($3, gateway_session_id), updated_at = NOW()
+       WHERE id = $1`,
+      [id, checkoutUrl, gatewaySessionId ?? null],
+    );
+  },
+};
