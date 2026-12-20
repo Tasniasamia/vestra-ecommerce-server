@@ -13,6 +13,30 @@ export type OrderStatus =
 
 export type PaymentStatus = "pending" | "success" | "failed" | "cancelled";
 
+export type AdminOrderActionStatus = "shipped" | "completed" | "cancelled";
+
+export interface AdminOrderRecord extends OrderRecord {
+  user_full_name?: string | null;
+  user_email?: string | null;
+  user_phone?: string | null;
+  user_role?: string | null;
+  item_count?: number;
+}
+
+export interface OrderListFilters {
+  search?: string;
+  status?: string;
+  paymentStatus?: string;
+  paymentMethod?: string;
+  userId?: string;
+  fromDate?: string;
+  toDate?: string;
+  page: number;
+  limit: number;
+  sortBy?: string;
+  sortDir?: "asc" | "desc";
+}
+
 export interface OrderItemRecord {
   id: number;
   order_id: number;
@@ -112,6 +136,83 @@ export const OrderModel = {
       CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
       CREATE INDEX IF NOT EXISTS idx_orders_number ON orders(order_number);
       CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+
+      -- Migrate legacy UUID ids (orders / order_items) to numeric BIGSERIAL
+      DO $$
+      DECLARE
+        ord_id_type TEXT;
+      BEGIN
+        SELECT c.data_type INTO ord_id_type
+        FROM information_schema.columns c
+        WHERE c.table_schema = current_schema()
+          AND c.table_name = 'orders'
+          AND c.column_name = 'id';
+
+        IF ord_id_type = 'uuid' THEN
+          ALTER TABLE order_items DROP CONSTRAINT IF EXISTS order_items_order_id_fkey;
+          ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_pkey;
+          ALTER TABLE orders ADD COLUMN id_big BIGSERIAL;
+
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns c
+            WHERE c.table_schema = current_schema()
+              AND c.table_name = 'order_items'
+              AND c.column_name = 'order_id'
+              AND c.data_type = 'uuid'
+          ) THEN
+            ALTER TABLE order_items ADD COLUMN order_id_big BIGINT;
+            UPDATE order_items oi
+              SET order_id_big = o.id_big
+              FROM orders o
+              WHERE o.id = oi.order_id;
+            ALTER TABLE order_items DROP COLUMN order_id;
+            ALTER TABLE order_items RENAME COLUMN order_id_big TO order_id;
+          END IF;
+
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns c
+            WHERE c.table_schema = current_schema()
+              AND c.table_name = 'order_items'
+              AND c.column_name = 'id'
+              AND c.data_type = 'uuid'
+          ) THEN
+            ALTER TABLE order_items DROP CONSTRAINT IF EXISTS order_items_pkey;
+            ALTER TABLE order_items ADD COLUMN id_big BIGSERIAL;
+            ALTER TABLE order_items DROP COLUMN id;
+            ALTER TABLE order_items RENAME COLUMN id_big TO id;
+            ALTER TABLE order_items ADD PRIMARY KEY (id);
+            ALTER SEQUENCE order_items_id_big_seq RENAME TO order_items_id_seq;
+          END IF;
+
+          ALTER TABLE orders DROP COLUMN id;
+          ALTER TABLE orders RENAME COLUMN id_big TO id;
+          ALTER TABLE orders ADD PRIMARY KEY (id);
+          ALTER SEQUENCE orders_id_big_seq RENAME TO orders_id_seq;
+          CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+          ALTER TABLE order_items
+            ADD CONSTRAINT order_items_order_id_fkey
+            FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE;
+        END IF;
+      END $$;
+
+      -- Reconcile abandoned checkout attempts: an awaiting_payment order whose only
+      -- payment attempts failed (and has no live/successful session) can never settle.
+      DO $$
+      BEGIN
+        IF to_regclass('payments') IS NOT NULL THEN
+          UPDATE orders o
+             SET status = 'failed', payment_status = 'failed', updated_at = NOW()
+           WHERE o.status = 'awaiting_payment'
+             AND o.payment_status = 'pending'
+             AND EXISTS (
+               SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.status = 'failed'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM payments p
+               WHERE p.order_id = o.id AND p.status IN ('pending', 'success')
+             );
+        END IF;
+      END $$;
     `);
   },
 
@@ -264,6 +365,134 @@ export const OrderModel = {
     }));
   },
 
+  /** Admin: paginated / searchable list of all orders with customer + item count. */
+  async listAll(
+    filters: OrderListFilters,
+  ): Promise<{ items: AdminOrderRecord[]; total: number }> {
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+
+    if (filters.search) {
+      values.push(`%${filters.search}%`);
+      const i = values.length;
+      conditions.push(
+        `(o.order_number ILIKE $${i} OR o.customer_name ILIKE $${i} OR o.customer_email ILIKE $${i}
+          OR o.customer_phone ILIKE $${i} OR COALESCE(o.transaction_id, '') ILIKE $${i}
+          OR o.payment_method_code ILIKE $${i} OR COALESCE(u.full_name, '') ILIKE $${i}
+          OR COALESCE(u.email, '') ILIKE $${i})`,
+      );
+    }
+    if (filters.status) {
+      values.push(filters.status);
+      conditions.push(`lower(o.status) = lower($${values.length})`);
+    }
+    if (filters.paymentStatus) {
+      values.push(filters.paymentStatus);
+      conditions.push(`lower(o.payment_status) = lower($${values.length})`);
+    }
+    if (filters.paymentMethod) {
+      values.push(filters.paymentMethod);
+      conditions.push(`lower(o.payment_method_code) = lower($${values.length})`);
+    }
+    if (filters.userId) {
+      values.push(filters.userId);
+      conditions.push(`o.user_id = $${values.length}`);
+    }
+    if (filters.fromDate) {
+      values.push(filters.fromDate);
+      conditions.push(`o.created_at >= $${values.length}::date`);
+    }
+    if (filters.toDate) {
+      values.push(filters.toDate);
+      conditions.push(`o.created_at < ($${values.length}::date + interval '1 day')`);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const sortColumns: Record<string, string> = {
+      created_at: "o.created_at",
+      updated_at: "o.updated_at",
+      paid_at: "o.paid_at",
+      total: "o.total",
+      status: "o.status",
+      payment_status: "o.payment_status",
+      order_number: "o.order_number",
+      customer_name: "o.customer_name",
+    };
+    const sortColumn = sortColumns[filters.sortBy ?? "created_at"] ?? "o.created_at";
+    const sortDir = filters.sortDir === "asc" ? "ASC" : "DESC";
+
+    const countResult = await query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM orders o
+       LEFT JOIN users u ON u.id = o.user_id
+       ${where}`,
+      values,
+    );
+    const total = Number(countResult.rows[0]?.count ?? 0);
+
+    const page = Math.max(1, filters.page || 1);
+    const limit = Math.min(100, Math.max(1, filters.limit || 20));
+    const offset = (page - 1) * limit;
+
+    const queryValues = [...values, limit, offset];
+    const { rows } = await query<AdminOrderRecord>(
+      `SELECT o.*,
+              u.full_name AS user_full_name,
+              u.email AS user_email,
+              u.phone AS user_phone,
+              u.role AS user_role,
+              (SELECT COALESCE(SUM(oi.quantity), 0) FROM order_items oi WHERE oi.order_id = o.id)::int AS item_count
+       FROM orders o
+       LEFT JOIN users u ON u.id = o.user_id
+       ${where}
+       ORDER BY ${sortColumn} ${sortDir}, o.id DESC
+       LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+      queryValues,
+    );
+
+    const items = rows.map((r) => ({
+      ...r,
+      id: Number(r.id),
+      subtotal: Number(r.subtotal),
+      shipping_fee: Number(r.shipping_fee),
+      total: Number(r.total),
+      payment_method_id: r.payment_method_id !== null ? Number(r.payment_method_id) : null,
+      item_count: Number(r.item_count ?? 0),
+    }));
+
+    return { items, total };
+  },
+
+  /** Admin: update fulfillment lifecycle status (shipped / completed / cancelled). */
+  async updateStatus(
+    id: number,
+    status: AdminOrderActionStatus,
+    note?: string,
+  ): Promise<OrderRecord | null> {
+    if (status === "cancelled") {
+      await query(
+        `UPDATE orders SET
+           status = 'cancelled',
+           payment_status = CASE WHEN payment_status = 'success' THEN payment_status ELSE 'cancelled' END,
+           notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
+           updated_at = NOW()
+         WHERE id = $1`,
+        [id, note ?? ""],
+      );
+    } else {
+      await query(
+        `UPDATE orders SET
+           status = $2,
+           notes = CASE WHEN $3 <> '' THEN $3 ELSE notes END,
+           updated_at = NOW()
+         WHERE id = $1`,
+        [id, status, note ?? ""],
+      );
+    }
+    return this.findById(id, true);
+  },
+
   async markPaid(
     id: number,
     meta?: { transactionId?: string; gatewaySessionId?: string },
@@ -289,10 +518,31 @@ export const OrderModel = {
          payment_status = 'failed',
          notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
          updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1 AND payment_status <> 'success'`,
       [id, reason ?? ""],
     );
     return this.findById(id, true);
+  },
+
+  async markCancelled(id: number, reason?: string): Promise<OrderRecord | null> {
+    await query(
+      `UPDATE orders SET
+         status = 'cancelled',
+         payment_status = 'cancelled',
+         notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
+         updated_at = NOW()
+       WHERE id = $1 AND payment_status <> 'success'`,
+      [id, reason ?? ""],
+    );
+    return this.findById(id, true);
+  },
+
+  async setPaymentMethod(id: number, code: string, methodId: number | null): Promise<void> {
+    await query(
+      `UPDATE orders SET payment_method_code = $2, payment_method_id = $3, updated_at = NOW()
+       WHERE id = $1`,
+      [id, code, methodId],
+    );
   },
 
   async setCheckoutUrl(

@@ -16,6 +16,8 @@ app.use(
   }),
 );
 app.use(morgan(env.NODE_ENV === "development" ? "dev" : "combined"));
+// Stripe webhook needs the raw request body for signature verification.
+app.use("/api/v1/payments/webhook/stripe", express.raw({ type: "application/json" }));
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: true }));
 

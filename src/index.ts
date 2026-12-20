@@ -10,6 +10,7 @@ import { LanguageModel } from "./models/language.model";
 import { LookModel } from "./models/look.model";
 import { MediaModel } from "./models/media.model";
 import { PaymentMethodModel } from "./models/payment-method.model";
+import { PaymentModel } from "./models/payment.model";
 import { CartModel } from "./models/cart.model";
 import { CouponModel } from "./models/coupon.model";
 import { OrderModel } from "./models/order.model";
@@ -36,6 +37,7 @@ async function start() {
     await CartModel.ensureTable();
     await CouponModel.ensureTable();
     await OrderModel.ensureTable();
+    await PaymentModel.ensureTable();
     await SiteSettingsModel.ensureTable();
     await CategoryModel.ensureTable();
     await ProductModel.ensureTable();

@@ -71,6 +71,48 @@ export const PaymentMethodModel = {
       -- Backfill so NOT NULL never breaks inserts
       UPDATE payment_methods SET provider = code WHERE (provider IS NULL OR provider = '') AND code IS NOT NULL AND code <> '';
       UPDATE payment_methods SET code = provider WHERE (code IS NULL OR code = '') AND provider IS NOT NULL AND provider <> '';
+
+      -- Migrate legacy UUID id schema to numeric BIGSERIAL (expected by the app)
+      DO $$
+      DECLARE
+        pm_id_type TEXT;
+      BEGIN
+        SELECT c.data_type INTO pm_id_type
+        FROM information_schema.columns c
+        WHERE c.table_schema = current_schema()
+          AND c.table_name = 'payment_methods'
+          AND c.column_name = 'id';
+
+        IF pm_id_type = 'uuid' THEN
+          ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_method_id_fkey;
+          ALTER TABLE payment_methods DROP CONSTRAINT IF EXISTS payment_methods_pkey;
+          ALTER TABLE payment_methods ADD COLUMN id_big BIGSERIAL;
+
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns c
+            WHERE c.table_schema = current_schema()
+              AND c.table_name = 'orders'
+              AND c.column_name = 'payment_method_id'
+              AND c.data_type = 'uuid'
+          ) THEN
+            ALTER TABLE orders ADD COLUMN payment_method_id_big BIGINT;
+            UPDATE orders o
+              SET payment_method_id_big = pm.id_big
+              FROM payment_methods pm
+              WHERE pm.id = o.payment_method_id;
+            ALTER TABLE orders DROP COLUMN payment_method_id;
+            ALTER TABLE orders RENAME COLUMN payment_method_id_big TO payment_method_id;
+          END IF;
+
+          ALTER TABLE payment_methods DROP COLUMN id;
+          ALTER TABLE payment_methods RENAME COLUMN id_big TO id;
+          ALTER TABLE payment_methods ADD PRIMARY KEY (id);
+          ALTER SEQUENCE payment_methods_id_big_seq RENAME TO payment_methods_id_seq;
+          ALTER TABLE orders
+            ADD CONSTRAINT orders_payment_method_id_fkey
+            FOREIGN KEY (payment_method_id) REFERENCES payment_methods(id) ON DELETE SET NULL;
+        END IF;
+      END $$;
     `);
   },
 

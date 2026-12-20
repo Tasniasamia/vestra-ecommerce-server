@@ -18,6 +18,7 @@ import virtualTryOnRoutes from "./virtual-tryon.routes";
 import cartRoutes from "./cart.routes";
 import couponRoutes from "./coupon.routes";
 import orderRoutes from "./order.routes";
+import paymentRoutes from "./payment.routes";
 
 const router = Router();
 
@@ -48,6 +49,7 @@ router.use("/faqs", faqRoutes);
 router.use("/cart", cartRoutes);
 router.use("/coupons", couponRoutes);
 router.use("/orders", orderRoutes);
+router.use("/payments", paymentRoutes);
 router.use("/payment-methods", paymentMethodRoutes);
 router.use("/settings", siteSettingsRoutes);
 router.use("/categories", categoryRoutes);
