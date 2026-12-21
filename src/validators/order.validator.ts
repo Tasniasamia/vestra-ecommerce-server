@@ -1,21 +1,41 @@
 import { z } from "zod";
 
+/**
+ * Accept the canonical order lifecycle (placed / shipped / delivered / cancelled) and
+ * gracefully map legacy aliases sent by older clients or bookmarked URLs.
+ */
+const orderStatusQuerySchema = z.preprocess((value) => {
+  if (typeof value !== "string") return value;
+  const v = value.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === "placed" || v === "pending" || v === "awaiting_payment" || v === "paid") {
+    return "placed";
+  }
+  if (v === "shipped" || v === "out_for_delivery") return "shipped";
+  if (v === "delivered" || v === "completed") return "delivered";
+  if (v === "cancelled" || v === "canceled" || v === "cancel" || v === "failed") {
+    return "cancelled";
+  }
+  return v;
+}, z.enum(["placed", "shipped", "delivered", "cancelled"]).optional());
+
+const paymentStatusQuerySchema = z.preprocess((value) => {
+  if (typeof value !== "string") return value;
+  const v = value.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === "pending" || v === "unpaid" || v === "awaiting_payment") return "pending";
+  if (v === "success" || v === "paid" || v === "completed") return "success";
+  if (v === "failed") return "failed";
+  if (v === "cancelled" || v === "canceled" || v === "cancel") return "cancelled";
+  return v;
+}, z.enum(["pending", "success", "failed", "cancelled"]).optional());
+
 export const listOrderQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   search: z.string().trim().max(160).optional().default(""),
-  status: z
-    .enum([
-      "pending",
-      "awaiting_payment",
-      "paid",
-      "failed",
-      "cancelled",
-      "shipped",
-      "completed",
-    ])
-    .optional(),
-  payment_status: z.enum(["pending", "success", "failed", "cancelled"]).optional(),
+  status: orderStatusQuerySchema,
+  payment_status: paymentStatusQuerySchema,
   payment_method: z.string().trim().max(32).optional(),
   user_id: z.string().trim().max(64).optional(),
   from_date: z.string().trim().max(40).optional(),
@@ -37,7 +57,11 @@ export const listOrderQuerySchema = z.object({
 });
 
 export const updateOrderStatusSchema = z.object({
-  status: z.enum(["shipped", "completed", "cancelled"]),
+  status: z.preprocess((value) => {
+    if (typeof value !== "string") return value;
+    const v = value.trim().toLowerCase();
+    return v === "completed" ? "delivered" : v;
+  }, z.enum(["shipped", "delivered", "cancelled"])),
   note: z.string().trim().max(500).optional().default(""),
 });
 

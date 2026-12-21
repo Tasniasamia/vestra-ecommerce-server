@@ -7,6 +7,7 @@ import { OrderModel, type OrderRecord } from "../../models/order.model";
 import {
   PaymentModel,
   toPaymentResponse,
+  type PaymentAmountRow,
   type PaymentListFilters,
   type PaymentRecord,
   type PaymentResponse,
@@ -54,6 +55,20 @@ export interface CheckoutResponse {
 }
 
 export interface PaymentSummary {
+  /** Billed income = received + receivable (paid + unpaid orders). */
+  total_income: number;
+  /** Successfully settled payments. */
+  total_received: number;
+  /** Pending / unpaid amount, including COD orders awaiting delivery. */
+  account_receivable: number;
+  failed_amount: number;
+  cancelled_amount: number;
+  total_payments: number;
+  success_count: number;
+  pending_count: number;
+  failed_count: number;
+  cancelled_count: number;
+  /** Legacy aliases kept for older clients. */
   pending: number;
   paid: number;
   total: number;
@@ -266,7 +281,7 @@ async function markAttemptFailed(paymentId: number, err: unknown): Promise<void>
   }
 }
 
-async function buildPaymentSummary(rows: Array<{ status: string; currency: string; total: number }>): Promise<PaymentSummary> {
+async function buildPaymentSummary(rows: PaymentAmountRow[]): Promise<PaymentSummary> {
   const currencies = await CurrencyModel.list();
   const byCode = new Map(currencies.map((c) => [c.code.toUpperCase(), c]));
   const defaultCurrency = currencies.find((c) => c.is_default) ?? currencies[0];
@@ -274,12 +289,16 @@ async function buildPaymentSummary(rows: Array<{ status: string; currency: strin
   const defaultRate = defaultCurrency?.rate_to_bdt || 1;
 
   let pending = 0;
-  let paid = 0;
+  let received = 0;
+  let failed = 0;
+  let cancelled = 0;
+  let pendingCount = 0;
+  let successCount = 0;
+  let failedCount = 0;
+  let cancelledCount = 0;
 
   for (const row of rows) {
     const status = String(row.status || "").toLowerCase().trim();
-    if (status !== "pending" && status !== "success") continue;
-
     let amount = Number(row.total || 0);
     const code = String(row.currency || defaultCode).toUpperCase();
     if (code !== defaultCode) {
@@ -288,15 +307,40 @@ async function buildPaymentSummary(rows: Array<{ status: string; currency: strin
         amount = (amount * currency.rate_to_bdt) / defaultRate;
       }
     }
+    const count = Math.max(0, Number(row.count || 0));
 
-    if (status === "pending") pending += amount;
-    else paid += amount;
+    if (status === "pending") {
+      pending += amount;
+      pendingCount += count;
+    } else if (status === "success") {
+      received += amount;
+      successCount += count;
+    } else if (status === "failed") {
+      failed += amount;
+      failedCount += count;
+    } else if (status === "cancelled") {
+      cancelled += amount;
+      cancelledCount += count;
+    }
   }
 
+  const totalIncome = round2(received + pending);
+  const totalReceived = round2(received);
+  const receivable = round2(pending);
   return {
-    pending: round2(pending),
-    paid: round2(paid),
-    total: round2(pending + paid),
+    total_income: totalIncome,
+    total_received: totalReceived,
+    account_receivable: receivable,
+    failed_amount: round2(failed),
+    cancelled_amount: round2(cancelled),
+    total_payments: successCount + pendingCount + failedCount + cancelledCount,
+    success_count: successCount,
+    pending_count: pendingCount,
+    failed_count: failedCount,
+    cancelled_count: cancelledCount,
+    pending: receivable,
+    paid: totalReceived,
+    total: totalIncome,
     currency: defaultCode,
   };
 }
@@ -397,6 +441,143 @@ async function handleStripeSessionFail(
 }
 
 export const PaymentService = {
+  /** Create (or return) the pending Cash on Delivery payment record for an order. */
+  async recordCodPayment(order: OrderRecord): Promise<PaymentRecord> {
+    const existing = await PaymentModel.findByOrderId(order.id);
+    if (existing && String(existing.payment_method || "").toLowerCase() === "cod") {
+      return existing;
+    }
+    const transactionId = `COD-${order.order_number}`;
+    const byTxn = await PaymentModel.findByTransactionId(transactionId);
+    if (byTxn) return byTxn;
+
+    const paymentStatus = String(order.payment_status || "").toLowerCase();
+    const status: PaymentStatus =
+      paymentStatus === "success"
+        ? "success"
+        : paymentStatus === "failed"
+          ? "failed"
+          : paymentStatus === "cancelled"
+            ? "cancelled"
+            : "pending";
+
+    return PaymentModel.create({
+      orderId: order.id,
+      userId: order.user_id,
+      amount: Number(order.total),
+      currency: order.currency || "USD",
+      reason: `Order ${order.order_number}`,
+      paymentMethod: "cod",
+      status,
+      transactionId,
+      gatewayResponse: "",
+    });
+  },
+
+  /**
+   * Keep the payment record aligned with the order lifecycle:
+   * - COD: pending until delivered → success; cancelled orders → cancelled.
+   * - Online: an unpaid order cancelled by an admin also closes its pending attempt.
+   */
+  async syncOrderPayment(order: OrderRecord): Promise<void> {
+    const method = String(order.payment_method_code || "").trim().toLowerCase();
+    if (method === "cod") {
+      const desiredStatus: PaymentStatus =
+        order.payment_status === "success"
+          ? "success"
+          : order.payment_status === "failed"
+            ? "failed"
+            : order.payment_status === "cancelled"
+              ? "cancelled"
+              : "pending";
+      const existing = await PaymentModel.findByOrderId(order.id);
+      const codPayment =
+        existing && String(existing.payment_method || "").toLowerCase() === "cod"
+          ? existing
+          : await this.recordCodPayment(order);
+      await PaymentModel.update(codPayment.id, {
+        status: desiredStatus,
+        paidAt: desiredStatus === "success" ? (order.paid_at ?? new Date().toISOString()) : null,
+      });
+      return;
+    }
+
+    if (order.payment_status === "success") {
+      const existing = await PaymentModel.findByOrderId(order.id);
+      if (existing) {
+        if (existing.status !== "success") {
+          await PaymentModel.update(existing.id, {
+            status: "success",
+            paidAt: order.paid_at ?? new Date().toISOString(),
+          });
+        }
+        return;
+      }
+      const method =
+        String(order.payment_method_code || "manual").trim().toLowerCase() || "manual";
+      const transactionId =
+        String(order.transaction_id || "").trim() || `TXN-${order.order_number}`;
+      const already = await PaymentModel.findByTransactionId(transactionId);
+      if (already) {
+        if (already.status !== "success") {
+          await PaymentModel.update(already.id, {
+            status: "success",
+            paidAt: order.paid_at ?? new Date().toISOString(),
+          });
+        }
+        return;
+      }
+      const created = await PaymentModel.create({
+        orderId: order.id,
+        userId: order.user_id,
+        amount: Number(order.total),
+        currency: order.currency || "USD",
+        reason: `Order ${order.order_number}`,
+        paymentMethod: method,
+        status: "success",
+        transactionId,
+      });
+      await PaymentModel.update(created.id, {
+        status: "success",
+        paidAt: order.paid_at ?? new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (order.payment_status === "cancelled") {
+      const existing = await PaymentModel.findByOrderId(order.id);
+      if (existing && existing.status === "pending") {
+        await PaymentModel.update(existing.id, { status: "cancelled" });
+      }
+    }
+  },
+
+  /** Record a failed attempt when the gateway session could not even be created. */
+  async recordFailedAttempt(
+    order: OrderRecord,
+    methodCode: string | undefined,
+    errorMessage: string,
+  ): Promise<void> {
+    const existing = await PaymentModel.findByOrderId(order.id);
+    if (existing) return;
+    const transactionId = `FAILED-${order.order_number}`;
+    const already = await PaymentModel.findByTransactionId(transactionId);
+    if (already) return;
+    const paymentMethod =
+      (methodCode || order.payment_method_code || "manual").trim().toLowerCase() || "manual";
+    await PaymentModel.create({
+      orderId: order.id,
+      userId: order.user_id,
+      amount: Number(order.total),
+      currency: order.currency || "USD",
+      reason: `Order ${order.order_number}`,
+      paymentMethod,
+      status: "failed",
+      transactionId,
+      gatewayResponse: JSON.stringify({ error: errorMessage }),
+    });
+  },
+
   /**
    * Create a payment attempt + gateway checkout session for an existing order.
    * Used by POST /payments/checkout and by POST /orders/checkout for online methods.
@@ -415,11 +596,14 @@ export const PaymentService = {
     if (!order) throw new AppError("Order not found.", 404);
     if (order.user_id !== userId && !isAdmin) throw new AppError("Order not found.", 404);
 
-    if (order.payment_status === "success" || order.status === "paid") {
+    if (order.payment_status === "success") {
       throw new AppError("Order is already paid.", 400);
     }
     if (order.status === "cancelled") {
       throw new AppError("Order is cancelled.", 400);
+    }
+    if (order.status === "shipped" || order.status === "delivered") {
+      throw new AppError("This order can no longer be paid online.", 400);
     }
 
     const methodCode = (input.paymentMethod || order.payment_method_code || "")

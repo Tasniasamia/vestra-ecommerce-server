@@ -90,22 +90,27 @@ export const OrderController = {
       notes: body.notes,
     });
 
-    // COD → mark paid immediately (cash on delivery)
-    if (method.code === "cod") {
-      const paid = await OrderModel.markPaid(order.id, {
-        transactionId: `COD-${order.order_number}`,
-      });
+    // COD → order placed; payment stays pending until the order is delivered.
+    if (String(method.code).trim().toLowerCase() === "cod") {
+      await PaymentService.recordCodPayment(order);
       await CartModel.clear(userId);
       if (couponId) await CouponModel.incrementUsed(couponId);
+      const placed = await OrderModel.findById(order.id, true);
       return res.status(201).json({
         success: true,
         message: "Order placed successfully (Cash on Delivery).",
         data: {
-          order: paid,
+          order: placed,
           payment: {
             mode: "cod",
             redirect_url: null,
-            status: "success",
+            status: "pending",
+            payment_method: "cod",
+            order_id: order.id,
+            order_number: order.order_number,
+            amount: placed?.total ?? order.total,
+            currency: placed?.currency ?? order.currency,
+            transaction_id: order.transaction_id ?? `COD-${order.order_number}`,
           },
         },
       });
@@ -130,6 +135,11 @@ export const OrderController = {
       // The gateway session could not be started, so this order can never be paid.
       try {
         await OrderModel.markFailed(order.id);
+        await PaymentService.recordFailedAttempt(
+          order,
+          method.code,
+          err instanceof Error ? err.message : "Failed to start payment gateway session",
+        );
       } catch (markErr) {
         console.error("Failed to mark order failed after gateway error:", markErr);
       }
@@ -158,6 +168,15 @@ export const OrderController = {
     const body = schema.parse(req.body);
     const order = await OrderModel.findByOrderNumber(body.order_number);
     if (!order || order.user_id !== userId) throw new AppError("Order not found.", 404);
+    if (String(order.payment_method_code || "").toLowerCase() === "cod") {
+      throw new AppError(
+        "Cash on Delivery payments are collected when the order is delivered.",
+        400,
+      );
+    }
+    if (order.status === "cancelled") {
+      throw new AppError("Cancelled orders cannot be paid.", 400);
+    }
     if (order.payment_status === "success") {
       return res.status(200).json({ success: true, message: "Already paid.", data: { order } });
     }
@@ -165,6 +184,13 @@ export const OrderController = {
     const paid = await OrderModel.markPaid(order.id, {
       transactionId: body.transaction_id || `TXN-${order.order_number}`,
     });
+    if (paid) {
+      try {
+        await PaymentService.syncOrderPayment(paid);
+      } catch (syncErr) {
+        console.error("Failed to sync payment record after payment confirmation:", syncErr);
+      }
+    }
     await CartModel.clear(userId);
 
     return res.status(200).json({
@@ -225,22 +251,26 @@ export const OrderController = {
     });
   }),
 
-  /** Admin: update an order's fulfillment status (shipped / completed / cancelled). */
+  /** Admin: update an order's fulfillment status (shipped / delivered / cancelled). */
   adminUpdateStatus: asyncHandler(async (req: Request, res: Response) => {
     const id = z.coerce.number().int().positive().parse(req.params.id);
     const body = updateOrderStatusSchema.parse(req.body);
 
     const existing = await OrderModel.findById(id);
     if (!existing) throw new AppError("Order not found.", 404);
+    const isCod = String(existing.payment_method_code || "").trim().toLowerCase() === "cod";
 
-    if (existing.status === "completed") {
-      throw new AppError("Completed orders cannot be updated.", 400);
+    if (existing.status === "delivered") {
+      throw new AppError("Delivered orders cannot be updated.", 400);
     }
     if (existing.status === "cancelled" && body.status !== "cancelled") {
       throw new AppError("Cancelled orders cannot be updated.", 400);
     }
-    if ((body.status === "shipped" || body.status === "completed") && existing.payment_status !== "success") {
-      throw new AppError("Only paid orders can be marked as shipped or completed.", 400);
+    if (body.status === "shipped" && !isCod && existing.payment_status !== "success") {
+      throw new AppError("Only paid orders can be marked as shipped.", 400);
+    }
+    if (body.status === "delivered" && !isCod && existing.payment_status !== "success") {
+      throw new AppError("Only paid orders can be marked as delivered.", 400);
     }
     if (body.status === "cancelled" && existing.status === "shipped") {
       throw new AppError("Shipped orders cannot be cancelled.", 400);
@@ -254,10 +284,21 @@ export const OrderController = {
       });
     }
 
-    const order = await OrderModel.updateStatus(id, body.status, body.note);
+    const updated = await OrderModel.updateStatus(id, body.status, body.note);
+    if (updated) {
+      try {
+        await PaymentService.syncOrderPayment(updated);
+      } catch (syncErr) {
+        console.error("Failed to sync payment record after order status update:", syncErr);
+      }
+    }
+    const order = updated ? await OrderModel.findById(id, true) : null;
     return res.status(200).json({
       success: true,
-      message: "Order status updated",
+      message:
+        body.status === "delivered" && isCod
+          ? "Order delivered and Cash on Delivery payment marked as paid"
+          : "Order status updated",
       data: { order },
     });
   }),

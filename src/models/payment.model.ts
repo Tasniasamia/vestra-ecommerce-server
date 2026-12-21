@@ -24,6 +24,7 @@ export interface PaymentRecord {
   order_number?: string;
   order_status?: string;
   order_payment_status?: string;
+  order_payment_method_code?: string;
   order_total?: number;
   order_currency?: string;
   customer_name?: string;
@@ -40,6 +41,7 @@ export interface PaymentOrderInfo {
   order_number: string;
   status: string;
   payment_status: string;
+  payment_method_code: string;
   total: number;
   currency: string;
   customer_name: string;
@@ -78,6 +80,7 @@ export interface PaymentAmountRow {
   status: string;
   currency: string;
   total: number;
+  count: number;
 }
 
 export interface PaymentListFilters {
@@ -97,11 +100,45 @@ export interface PaymentListFilters {
   toDate?: string;
 }
 
+/**
+ * Normalise payment row statuses and derive the effective status for COD payments
+ * (COD settles only when its order is delivered, and cancels with the order).
+ * Expects `payments p LEFT JOIN orders o`.
+ */
+const NORMALIZED_PAYMENT_STATUS_SQL = `
+  CASE lower(COALESCE(p.status, ''))
+    WHEN 'success' THEN 'success'
+    WHEN 'paid' THEN 'success'
+    WHEN 'completed' THEN 'success'
+    WHEN 'failed' THEN 'failed'
+    WHEN 'cancelled' THEN 'cancelled'
+    WHEN 'canceled' THEN 'cancelled'
+    WHEN 'cancel' THEN 'cancelled'
+    ELSE 'pending'
+  END
+`;
+
+const EFFECTIVE_PAYMENT_STATUS_SQL = `
+  CASE
+    WHEN lower(COALESCE(NULLIF(p.payment_method, ''), o.payment_method_code, ''))
+         IN ('cod', 'cash_on_delivery', 'cash-on-delivery', 'cashondelivery') THEN
+      CASE
+        WHEN lower(COALESCE(o.status, '')) IN ('delivered', 'completed') THEN 'success'
+        WHEN lower(COALESCE(p.status, '')) = 'failed' THEN 'failed'
+        WHEN lower(COALESCE(p.status, '')) IN ('cancelled', 'canceled', 'cancel') THEN 'cancelled'
+        WHEN lower(COALESCE(o.status, '')) IN ('cancelled', 'canceled', 'failed') THEN 'cancelled'
+        ELSE 'pending'
+      END
+    ELSE ${NORMALIZED_PAYMENT_STATUS_SQL}
+  END
+`;
+
 const BASE_SELECT = `
   SELECT p.*,
          o.order_number,
          o.status AS order_status,
          o.payment_status AS order_payment_status,
+         o.payment_method_code AS order_payment_method_code,
          o.total AS order_total,
          o.currency AS order_currency,
          o.customer_name,
@@ -154,6 +191,7 @@ export function toPaymentResponse(p: PaymentRecord): PaymentResponse {
             order_number: p.order_number,
             status: p.order_status ?? "",
             payment_status: p.order_payment_status ?? "",
+            payment_method_code: p.order_payment_method_code ?? p.payment_method ?? "",
             total: Number(p.order_total ?? 0),
             currency: p.order_currency ?? "",
             customer_name: p.customer_name ?? "",
@@ -199,6 +237,68 @@ export const PaymentModel = {
       CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
       CREATE INDEX IF NOT EXISTS idx_payments_session ON payments(gateway_session_id);
       CREATE INDEX IF NOT EXISTS idx_payments_transaction ON payments(transaction_id);
+
+      -- Backfill a payment row for every order that predates payment tracking (e.g. COD orders,
+      -- orders whose gateway session failed before an attempt row was created).
+      INSERT INTO payments (
+        order_id, user_id, amount, currency, reason, payment_method, status,
+        transaction_id, gateway_session_id, checkout_url, gateway_response,
+        paid_at, created_at, updated_at
+      )
+      SELECT
+        o.id,
+        o.user_id,
+        o.total,
+        COALESCE(NULLIF(o.currency, ''), 'USD'),
+        'Order ' || o.order_number,
+        CASE
+          WHEN COALESCE(o.payment_method_code, '') <> '' THEN lower(o.payment_method_code)
+          ELSE 'manual'
+        END,
+        CASE
+          WHEN lower(o.payment_status) IN ('pending', 'success', 'failed', 'cancelled')
+            THEN lower(o.payment_status)
+          WHEN lower(o.status) = 'cancelled' THEN 'cancelled'
+          ELSE 'pending'
+        END,
+        CASE
+          WHEN COALESCE(o.transaction_id, '') <> '' THEN o.transaction_id
+          ELSE 'ORDER-' || o.order_number
+        END,
+        COALESCE(o.gateway_session_id, ''),
+        COALESCE(o.checkout_url, ''),
+        '',
+        o.paid_at,
+        o.created_at,
+        o.updated_at
+      FROM orders o
+      WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id)
+      ON CONFLICT (transaction_id) DO NOTHING;
+
+      -- Keep COD payment attempts in sync with the order's effective payment status.
+      UPDATE payments p
+         SET status = CASE
+               WHEN lower(o.payment_status) IN ('pending', 'success', 'failed', 'cancelled')
+                 THEN lower(o.payment_status)
+               ELSE p.status
+             END,
+             paid_at = CASE
+               WHEN lower(o.payment_status) = 'success' THEN COALESCE(p.paid_at, o.paid_at, NOW())
+               ELSE NULL
+             END,
+             updated_at = NOW()
+        FROM orders o
+       WHERE p.order_id = o.id
+         AND lower(p.payment_method) = 'cod'
+         AND (
+           p.status <> CASE
+             WHEN lower(o.payment_status) IN ('pending', 'success', 'failed', 'cancelled')
+               THEN lower(o.payment_status)
+             ELSE p.status
+           END
+           OR (lower(o.payment_status) = 'success' AND p.paid_at IS NULL)
+           OR (lower(o.payment_status) <> 'success' AND p.paid_at IS NOT NULL)
+         );
     `);
   },
 
@@ -350,8 +450,28 @@ export const PaymentModel = {
 
     qb.exact("p.user_id", filters.userId);
     qb.exact("p.order_id", filters.orderId);
-    qb.exactILike("p.status", filters.status);
-    qb.exactILike("p.payment_method", filters.paymentMethod);
+    if (filters.status) {
+      const raw = filters.status.trim().toLowerCase();
+      const status =
+        raw === "success" || raw === "paid" || raw === "completed"
+          ? "success"
+          : raw === "cancelled" || raw === "canceled" || raw === "cancel"
+            ? "cancelled"
+            : raw === "pending" || raw === "unpaid" || raw === "awaiting_payment"
+              ? "pending"
+              : raw;
+      qb.where(`${EFFECTIVE_PAYMENT_STATUS_SQL} = ?`, status);
+    }
+    if (filters.paymentMethod) {
+      const rawMethod = filters.paymentMethod.trim().toLowerCase();
+      const method = ["cash_on_delivery", "cash-on-delivery", "cashondelivery"].includes(rawMethod)
+        ? "cod"
+        : rawMethod;
+      qb.where(
+        `lower(COALESCE(NULLIF(p.payment_method, ''), o.payment_method_code, '')) = ?`,
+        method,
+      );
+    }
     qb.exactILike("p.currency", filters.currency);
     qb.priceRange("p.amount");
     qb.dateRange("p.created_at");
@@ -395,25 +515,35 @@ export const PaymentModel = {
     const conditions: string[] = [];
     const values: unknown[] = [];
     if (filters?.userId) {
-      conditions.push(`user_id = $${values.length + 1}`);
+      conditions.push(`p.user_id = $${values.length + 1}`);
       values.push(filters.userId);
     }
     if (filters?.orderId) {
-      conditions.push(`order_id = $${values.length + 1}`);
+      conditions.push(`p.order_id = $${values.length + 1}`);
       values.push(filters.orderId);
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const { rows } = await query<{ status: string; currency: string; total: string | number }>(
-      `SELECT status, currency, COALESCE(SUM(amount), 0) AS total
-       FROM payments
+    const { rows } = await query<{
+      status: string;
+      currency: string;
+      total: string | number;
+      count: string | number;
+    }>(
+      `SELECT ${EFFECTIVE_PAYMENT_STATUS_SQL} AS status,
+              p.currency,
+              COALESCE(SUM(p.amount), 0) AS total,
+              COUNT(*) AS count
+       FROM payments p
+       LEFT JOIN orders o ON o.id = p.order_id
        ${where}
-       GROUP BY status, currency`,
+       GROUP BY 1, p.currency`,
       values,
     );
     return rows.map((r) => ({
       status: r.status,
       currency: r.currency,
       total: Number(r.total),
+      count: Number(r.count),
     }));
   },
 };

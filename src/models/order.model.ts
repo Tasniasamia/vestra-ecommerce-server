@@ -2,18 +2,11 @@ import { query } from "../config/db";
 import type { LocalizedString } from "./translation.model";
 import type { PaymentMethodCode } from "./payment-method.model";
 
-export type OrderStatus =
-  | "pending"
-  | "awaiting_payment"
-  | "paid"
-  | "failed"
-  | "cancelled"
-  | "shipped"
-  | "completed";
+export type OrderStatus = "placed" | "shipped" | "delivered" | "cancelled";
 
 export type PaymentStatus = "pending" | "success" | "failed" | "cancelled";
 
-export type AdminOrderActionStatus = "shipped" | "completed" | "cancelled";
+export type AdminOrderActionStatus = "shipped" | "delivered" | "cancelled";
 
 export interface AdminOrderRecord extends OrderRecord {
   user_full_name?: string | null;
@@ -95,7 +88,7 @@ export const OrderModel = {
         id                   BIGSERIAL PRIMARY KEY,
         order_number         VARCHAR(40) NOT NULL UNIQUE,
         user_id              UUID NOT NULL,
-        status               VARCHAR(32) NOT NULL DEFAULT 'pending',
+        status               VARCHAR(32) NOT NULL DEFAULT 'placed',
         payment_status       VARCHAR(32) NOT NULL DEFAULT 'pending',
         payment_method_code  VARCHAR(32) NOT NULL DEFAULT '',
         payment_method_id    BIGINT,
@@ -195,24 +188,97 @@ export const OrderModel = {
         END IF;
       END $$;
 
-      -- Reconcile abandoned checkout attempts: an awaiting_payment order whose only
+      -- Reconcile abandoned checkout attempts: an unpaid order whose only
       -- payment attempts failed (and has no live/successful session) can never settle.
       DO $$
       BEGIN
         IF to_regclass('payments') IS NOT NULL THEN
           UPDATE orders o
-             SET status = 'failed', payment_status = 'failed', updated_at = NOW()
-           WHERE o.status = 'awaiting_payment'
-             AND o.payment_status = 'pending'
+             SET status = 'cancelled', payment_status = 'failed', updated_at = NOW()
+           WHERE lower(o.status) IN ('awaiting_payment', 'pending', 'placed')
+             AND lower(o.payment_status) = 'pending'
              AND EXISTS (
-               SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.status = 'failed'
+               SELECT 1 FROM payments p
+               WHERE p.order_id = o.id AND lower(p.status) = 'failed'
              )
              AND NOT EXISTS (
                SELECT 1 FROM payments p
-               WHERE p.order_id = o.id AND p.status IN ('pending', 'success')
+               WHERE p.order_id = o.id AND lower(p.status) IN ('pending', 'success')
              );
         END IF;
       END $$;
+
+      -- Canonicalise legacy order lifecycle values to placed / shipped / delivered / cancelled.
+      -- Drop the legacy check constraint first so 'placed' is accepted while rows are migrated.
+      ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_status_check;
+
+      UPDATE orders
+         SET status = 'placed', updated_at = NOW()
+       WHERE lower(status) IN ('pending', 'awaiting_payment', 'paid', 'processing');
+
+      UPDATE orders
+         SET status = 'delivered', updated_at = NOW()
+       WHERE lower(status) = 'completed';
+
+      UPDATE orders
+         SET status = 'cancelled', updated_at = NOW()
+       WHERE lower(status) IN ('failed', 'canceled');
+
+      ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'placed';
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'orders'::regclass AND conname = 'orders_status_check'
+        ) THEN
+          -- Keeps legacy aliases valid for any external writer while the API uses canonical values.
+          ALTER TABLE orders ADD CONSTRAINT orders_status_check
+            CHECK (status IN (
+              'placed', 'shipped', 'delivered', 'cancelled',
+              'pending', 'awaiting_payment', 'paid', 'processing',
+              'completed', 'failed', 'canceled'
+            ));
+        END IF;
+      END $$;
+
+      -- Normalise legacy payment status aliases to pending / success / failed / cancelled.
+      UPDATE orders
+         SET payment_status = CASE lower(payment_status)
+               WHEN 'paid' THEN 'success'
+               WHEN 'completed' THEN 'success'
+               WHEN 'unpaid' THEN 'pending'
+               WHEN 'awaiting_payment' THEN 'pending'
+               WHEN 'canceled' THEN 'cancelled'
+               ELSE lower(payment_status)
+             END,
+             updated_at = NOW()
+       WHERE lower(payment_status) IN ('paid', 'completed', 'unpaid', 'awaiting_payment', 'canceled');
+
+      -- Cash on Delivery stays unpaid until the order is actually delivered.
+      UPDATE orders
+         SET payment_status = 'pending', paid_at = NULL, updated_at = NOW()
+       WHERE lower(payment_method_code) = 'cod'
+         AND lower(status) IN ('placed', 'shipped')
+         AND (lower(payment_status) <> 'pending' OR paid_at IS NOT NULL);
+
+      UPDATE orders
+         SET payment_status = 'cancelled', paid_at = NULL, updated_at = NOW()
+       WHERE lower(payment_method_code) = 'cod'
+         AND lower(status) = 'cancelled'
+         AND (lower(payment_status) <> 'cancelled' OR paid_at IS NOT NULL);
+
+      UPDATE orders
+         SET payment_status = 'success',
+             paid_at = COALESCE(paid_at, updated_at, NOW()),
+             transaction_id = COALESCE(NULLIF(transaction_id, ''), 'COD-' || order_number),
+             updated_at = NOW()
+       WHERE lower(payment_method_code) = 'cod'
+         AND lower(status) = 'delivered'
+         AND (
+           lower(payment_status) <> 'success'
+           OR paid_at IS NULL
+           OR COALESCE(transaction_id, '') = ''
+         );
     `);
   },
 
@@ -248,6 +314,7 @@ export const OrderModel = {
     const total = subtotal + shipping;
     const orderNumber = genOrderNumber();
 
+    const isCod = input.paymentMethodCode.trim().toLowerCase() === "cod";
     const { rows } = await query<OrderRecord>(
       `INSERT INTO orders (
         order_number, user_id, status, payment_status,
@@ -255,14 +322,14 @@ export const OrderModel = {
         subtotal, shipping_fee, total,
         customer_name, customer_email, customer_phone,
         shipping_address, shipping_city, shipping_state, shipping_zip, shipping_country,
-        notes
+        notes, transaction_id
       ) VALUES (
-        $1,$2,'awaiting_payment','pending',
+        $1,$2,'placed','pending',
         $3,$4,$5,
         $6,$7,$8,
         $9,$10,$11,
         $12,$13,$14,$15,$16,
-        $17
+        $17,$18
       ) RETURNING *`,
       [
         orderNumber,
@@ -282,6 +349,7 @@ export const OrderModel = {
         input.shippingZip ?? "",
         input.shippingCountry ?? "",
         input.notes ?? "",
+        isCod ? `COD-${orderNumber}` : null,
       ],
     );
 
@@ -383,12 +451,39 @@ export const OrderModel = {
       );
     }
     if (filters.status) {
-      values.push(filters.status);
-      conditions.push(`lower(o.status) = lower($${values.length})`);
+      const status = filters.status.toLowerCase().trim();
+      const statusGroup =
+        status === "placed"
+          ? ["placed", "pending", "awaiting_payment", "paid"]
+          : status === "delivered"
+            ? ["delivered", "completed"]
+            : status === "cancelled"
+              ? ["cancelled", "canceled", "failed"]
+              : [status];
+      values.push(statusGroup);
+      conditions.push(`lower(o.status) = ANY($${values.length}::text[])`);
     }
     if (filters.paymentStatus) {
-      values.push(filters.paymentStatus);
-      conditions.push(`lower(o.payment_status) = lower($${values.length})`);
+      const raw = filters.paymentStatus.toLowerCase().trim();
+      const paymentStatus =
+        raw === "paid" || raw === "completed"
+          ? "success"
+          : raw === "unpaid" || raw === "awaiting_payment"
+            ? "pending"
+            : raw === "canceled" || raw === "cancel"
+              ? "cancelled"
+              : raw;
+      values.push(paymentStatus);
+      conditions.push(
+        `CASE lower(o.payment_status)
+           WHEN 'paid' THEN 'success'
+           WHEN 'completed' THEN 'success'
+           WHEN 'unpaid' THEN 'pending'
+           WHEN 'awaiting_payment' THEN 'pending'
+           WHEN 'canceled' THEN 'cancelled'
+           ELSE lower(o.payment_status)
+         END = lower($${values.length})`,
+      );
     }
     if (filters.paymentMethod) {
       values.push(filters.paymentMethod);
@@ -464,7 +559,7 @@ export const OrderModel = {
     return { items, total };
   },
 
-  /** Admin: update fulfillment lifecycle status (shipped / completed / cancelled). */
+  /** Admin: update fulfillment lifecycle status (shipped / delivered / cancelled). */
   async updateStatus(
     id: number,
     status: AdminOrderActionStatus,
@@ -475,6 +570,29 @@ export const OrderModel = {
         `UPDATE orders SET
            status = 'cancelled',
            payment_status = CASE WHEN payment_status = 'success' THEN payment_status ELSE 'cancelled' END,
+           notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
+           updated_at = NOW()
+         WHERE id = $1`,
+        [id, note ?? ""],
+      );
+    } else if (status === "delivered") {
+      // Delivering a COD order collects the cash — mark its payment successful now.
+      await query(
+        `UPDATE orders SET
+           status = 'delivered',
+           payment_status = CASE
+             WHEN lower(payment_method_code) = 'cod' THEN 'success'
+             ELSE payment_status
+           END,
+           paid_at = CASE
+             WHEN lower(payment_method_code) = 'cod' THEN COALESCE(paid_at, NOW())
+             ELSE paid_at
+           END,
+           transaction_id = CASE
+             WHEN lower(payment_method_code) = 'cod' AND COALESCE(transaction_id, '') = ''
+               THEN 'COD-' || order_number
+             ELSE transaction_id
+           END,
            notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
            updated_at = NOW()
          WHERE id = $1`,
@@ -499,11 +617,11 @@ export const OrderModel = {
   ): Promise<OrderRecord | null> {
     await query(
       `UPDATE orders SET
-         status = 'paid',
+         status = CASE WHEN lower(status) IN ('shipped', 'delivered') THEN status ELSE 'placed' END,
          payment_status = 'success',
          transaction_id = COALESCE($2, transaction_id),
          gateway_session_id = COALESCE($3, gateway_session_id),
-         paid_at = NOW(),
+         paid_at = COALESCE(paid_at, NOW()),
          updated_at = NOW()
        WHERE id = $1`,
       [id, meta?.transactionId ?? null, meta?.gatewaySessionId ?? null],
@@ -514,7 +632,7 @@ export const OrderModel = {
   async markFailed(id: number, reason?: string): Promise<OrderRecord | null> {
     await query(
       `UPDATE orders SET
-         status = 'failed',
+         status = 'cancelled',
          payment_status = 'failed',
          notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
          updated_at = NOW()
