@@ -34,6 +34,7 @@ const envSchema = z.object({
   AI_TRYON_MODEL: z.string().default("gemini-3.1-flash-image"),
   GEMINI_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
+  HRM_SHIFT_TOKEN_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
 });
 
 const parsed = envSchema.safeParse(process.env);

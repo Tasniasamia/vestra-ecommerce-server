@@ -12,9 +12,44 @@ export type PermissionModule =
   | "site_settings"
   | "faqs"
   | "contacts"
-  | "hrm";
+  | "hrm"
+  | "hrm_dashboard"
+  | "hrm_employees"
+  | "hrm_schedules"
+  | "hrm_attendance"
+  | "hrm_leave"
+  | "hrm_shift_exchange"
+  | "hrm_payroll"
+  | "hrm_payments"
+  | "hrm_performance"
+  | "hrm_activity";
 
 export type PermissionAction = "view" | "create" | "update" | "delete";
+
+export interface HrmEmployeeRecord {
+  id: string;
+  user_id: string;
+  employee_code: string | null;
+  department: string | null;
+  designation: string | null;
+  salary: string | number | null;
+  joined_at: string | null;
+  status: "active" | "on_leave" | "terminated";
+  manager_id: string | null;
+  employment_type: string;
+  assigned_shift_id: string | null;
+  working_days: number[] | null;
+  schedule_start_time: string | null;
+  schedule_end_time: string | null;
+  schedule_break_minutes: number | null;
+  schedule_crosses_midnight: boolean | null;
+  work_location: string | null;
+  termination_date: string | null;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface UserRecord {
   id: string;
@@ -60,12 +95,14 @@ export interface JwtPayload {
   sub: string;
   email: string;
   role: UserRole;
+  sid?: string;
 }
 
 declare global {
   namespace Express {
     interface Request {
       user?: JwtPayload;
+      hrmEmployee?: HrmEmployeeRecord;
     }
   }
 }

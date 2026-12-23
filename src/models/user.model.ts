@@ -1,4 +1,5 @@
 import { query } from "../config/db";
+import { AppError } from "../utils/AppError";
 import type { SafeUser, UserRecord, UserRole } from "../types";
 
 export function toSafeUser(u: UserRecord): SafeUser {
@@ -208,6 +209,21 @@ export const UserModel = {
       isVerified?: boolean;
     },
   ): Promise<UserRecord | null> {
+    if (input.role !== undefined) {
+      const linked = await query("SELECT 1 FROM employees WHERE user_id = $1 LIMIT 1", [userId]);
+      if (linked.rowCount && input.role !== "employee") {
+        throw new AppError(
+          "This account is linked to an employee profile and must keep the employee role. Update the employee record or remove it first.",
+          409,
+        );
+      }
+      if (!linked.rowCount && input.role === "employee") {
+        throw new AppError(
+          "Use HRM employee setup to create an employee profile before assigning the employee role.",
+          400,
+        );
+      }
+    }
     const fields: string[] = [];
     const values: unknown[] = [userId];
     let idx = 2;
@@ -250,6 +266,13 @@ export const UserModel = {
   },
 
   async deleteById(userId: string): Promise<boolean> {
+    const linked = await query("SELECT 1 FROM employees WHERE user_id = $1 LIMIT 1", [userId]);
+    if (linked.rowCount) {
+      throw new AppError(
+        "This account is linked to an employee profile with protected HRM records and cannot be deleted. Remove the employee profile first or deactivate the account.",
+        409,
+      );
+    }
     const result = await query("DELETE FROM users WHERE id = $1", [userId]);
     return (result.rowCount ?? 0) > 0;
   },

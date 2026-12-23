@@ -1,0 +1,1031 @@
+import type { PoolClient } from "pg";
+import { withTransaction } from "../../config/db";
+import { HrmEmployeeModel } from "../../models/hrm/employee.model";
+import {
+  HrmWorkforceModel,
+  type AttendanceRecord,
+  type AttendanceWithDetails,
+  type HolidayRecord,
+  type LeaveTypeRecord,
+  type ScheduleWithDetails,
+  type ShiftRecord,
+  type SpecialWorkingDayRecord,
+} from "../../models/hrm/workforce.model";
+import { HrmAuditService } from "./audit.service";
+import { HrmNotificationService } from "./notification.service";
+import { isUniqueViolation } from "./helpers";
+import type {
+  BulkScheduleInput,
+  CreateAttendanceInput,
+  CreateHolidayInput,
+  CreateScheduleInput,
+  CreateShiftInput,
+  UpdateAttendanceInput,
+  UpdateHolidayInput,
+  UpdateLeaveTypeInput,
+  CreateLeaveTypeInput,
+  CreateSpecialWorkingDayInput,
+  UpdateEmployeeInput,
+  UpdateSpecialWorkingDayInput,
+} from "../../validators/hrm.validator";
+import { AppError } from "../../utils/AppError";
+import {
+  addDays,
+  dhakaDateOfTimestamp,
+  dhakaLocalToIso,
+  formatTimeForDb,
+  minutesBetween,
+  todayDhaka,
+} from "../../utils/hrm-date";
+import type { HrmEmployeeRecord } from "../../types";
+import {
+  loadEmployeeWorkConfig,
+  resolveScheduleCalendar,
+  resolveScheduleForDate,
+  type ResolvedSchedule,
+} from "./schedule-resolver";
+
+interface Actor {
+  userId: string;
+  email: string;
+  employeeId?: string | null;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+}
+
+function actorAudit(actor: Actor) {
+  return {
+    actorUserId: actor.userId,
+    actorEmployeeId: actor.employeeId ?? null,
+    actorEmail: actor.email,
+    ipAddress: actor.ipAddress ?? null,
+    userAgent: actor.userAgent ?? null,
+  };
+}
+
+function computeScheduleWindow(shift: ShiftRecord, workDate: string, crossesOverride?: boolean) {
+  const start = formatTimeForDb(shift.start_time);
+  const end = formatTimeForDb(shift.end_time);
+  const crosses = crossesOverride ?? Boolean(shift.crosses_midnight);
+  if (!crosses && end <= start) {
+    throw new AppError("Shift end time must be after start time unless it crosses midnight.", 400);
+  }
+  return {
+    scheduledStart: dhakaLocalToIso(workDate, start, false),
+    scheduledEnd: dhakaLocalToIso(workDate, end, crosses),
+  };
+}
+
+export interface AttendanceMetrics {
+  status: AttendanceRecord["status"];
+  lateMinutes: number;
+  earlyLeaveMinutes: number;
+  overtimeMinutes: number;
+  workedMinutes: number;
+  lateSeconds: number;
+  earlyLeaveSeconds: number;
+  overtimeSeconds: number;
+  workedSeconds: number;
+}
+
+interface MetricsSchedule {
+  scheduled_start: string;
+  scheduled_end: string;
+  break_minutes: number;
+}
+
+export function computeAttendanceMetrics(input: {
+  clockInAt: string;
+  clockOutAt: string | null;
+  schedule: MetricsSchedule | null;
+}): AttendanceMetrics {
+  const clockInMs = new Date(input.clockInAt).getTime();
+  const clockOutMs = input.clockOutAt ? new Date(input.clockOutAt).getTime() : null;
+  if (Number.isNaN(clockInMs)) throw new AppError("Invalid clock-in time.", 400);
+  if (clockOutMs !== null && (Number.isNaN(clockOutMs) || clockOutMs <= clockInMs)) {
+    throw new AppError("Clock-out time must be after clock-in time.", 400);
+  }
+
+  const rawWorkedSeconds = clockOutMs !== null ? Math.floor((clockOutMs - clockInMs) / 1000) : 0;
+
+  if (!input.schedule) {
+    const workedSeconds = Math.max(0, rawWorkedSeconds);
+    const workedMinutes = Math.floor(workedSeconds / 60);
+    let status: AttendanceRecord["status"] = "present";
+    if (clockOutMs !== null && workedMinutes < 240) status = "half_day";
+    return {
+      status,
+      lateMinutes: 0,
+      earlyLeaveMinutes: 0,
+      overtimeMinutes: 0,
+      workedMinutes,
+      lateSeconds: 0,
+      earlyLeaveSeconds: 0,
+      overtimeSeconds: 0,
+      workedSeconds,
+    };
+  }
+
+  const shift = input.schedule;
+  const startMs = new Date(shift.scheduled_start).getTime();
+  const endMs = new Date(shift.scheduled_end).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+    throw new AppError("Schedule has invalid start/end times.", 500);
+  }
+
+  // Zero-grace lateness: any clock-in after the exact scheduled start records
+  // the real late duration in seconds (and whole minutes for reporting).
+  const lateSeconds = Math.max(0, Math.floor((clockInMs - startMs) / 1000));
+  const earlyLeaveSeconds =
+    clockOutMs !== null ? Math.max(0, Math.floor((endMs - clockOutMs) / 1000)) : 0;
+  const overtimeSeconds =
+    clockOutMs !== null ? Math.max(0, Math.floor((clockOutMs - endMs) / 1000)) : 0;
+
+  let workedSeconds = 0;
+  if (clockOutMs !== null) {
+    const shiftDuration = Math.floor((endMs - startMs) / 1000);
+    const scheduledWorked = Math.max(0, rawWorkedSeconds);
+    const breakSeconds = Math.min(
+      scheduledWorked,
+      Math.max(0, Number(shift.break_minutes) || 0) * 60,
+    );
+    workedSeconds = Math.max(0, scheduledWorked - breakSeconds);
+    if (shiftDuration <= 0) workedSeconds = 0;
+  }
+
+  const isLate = lateSeconds > 0;
+  const isEarly = clockOutMs !== null && earlyLeaveSeconds > 0;
+
+  let status: AttendanceRecord["status"];
+  if (clockOutMs !== null) {
+    const shiftMinusBreakSeconds = Math.max(
+      1,
+      Math.floor((endMs - startMs) / 1000) - (Number(shift.break_minutes) || 0) * 60,
+    );
+    if (workedSeconds < shiftMinusBreakSeconds * 0.5) {
+      status = "half_day";
+    } else if (isLate && isEarly) status = "late_and_early";
+    else if (isLate) status = "late";
+    else if (isEarly) status = "early_leave";
+    else status = "present";
+  } else {
+    status = isLate ? "late" : "present";
+  }
+
+  return {
+    status,
+    lateMinutes: Math.floor(lateSeconds / 60),
+    earlyLeaveMinutes: Math.floor(earlyLeaveSeconds / 60),
+    overtimeMinutes: Math.floor(overtimeSeconds / 60),
+    workedMinutes: Math.floor(workedSeconds / 60),
+    lateSeconds,
+    earlyLeaveSeconds,
+    overtimeSeconds,
+    workedSeconds,
+  };
+}
+
+function asMetricsSchedule(schedule: ResolvedSchedule | ScheduleWithDetails | null): MetricsSchedule | null {
+  if (!schedule) return null;
+  if ("scheduledStart" in schedule) {
+    return {
+      scheduled_start: schedule.scheduledStart,
+      scheduled_end: schedule.scheduledEnd,
+      break_minutes: schedule.breakMinutes,
+    };
+  }
+  return {
+    scheduled_start: schedule.scheduled_start,
+    scheduled_end: schedule.scheduled_end,
+    break_minutes: Number(schedule.break_minutes) || 0,
+  };
+}
+
+async function findScheduleForAttendance(
+  employeeId: string,
+  workDate: string,
+  client: PoolClient,
+): Promise<ResolvedSchedule | null> {
+  const employee = await HrmEmployeeModel.findById(employeeId, client);
+  if (!employee) return null;
+  return resolveScheduleForDate(employee, workDate, client);
+}
+
+export const HrmWorkforceService = {
+  /* ------------------------------- Shifts ------------------------------- */
+  async listShifts(activeOnly = false) {
+    return HrmWorkforceModel.listShifts(activeOnly);
+  },
+
+  async createShift(input: CreateShiftInput, actor: Actor) {
+    const startTime = formatTimeForDb(input.start_time);
+    const endTime = formatTimeForDb(input.end_time);
+    const crossesMidnight = input.crosses_midnight ?? endTime <= startTime;
+    if (!crossesMidnight && endTime <= startTime) {
+      throw new AppError("Shift end time must be after start time unless it crosses midnight.", 400);
+    }
+    const shift = await withTransaction(async (client) => {
+      const created = await HrmWorkforceModel.createShift(client, {
+        name: input.name,
+        startTime,
+        endTime,
+        crossesMidnight,
+        breakMinutes: input.break_minutes,
+        graceLateMinutes: input.grace_late_minutes,
+        graceEarlyMinutes: input.grace_early_minutes,
+        createdBy: actor.userId,
+      });
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "shift.created",
+          entityType: "shift",
+          entityId: created.id,
+          newValues: created,
+        },
+        client,
+      );
+      return created;
+    });
+    return shift;
+  },
+
+  async updateShift(id: string, input: Partial<CreateShiftInput>, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existing = await HrmWorkforceModel.findShiftById(id, client);
+      if (!existing) throw new AppError("Shift not found.", 404);
+
+      const startTime = input.start_time ? formatTimeForDb(input.start_time) : formatTimeForDb(existing.start_time);
+      const endTime = input.end_time ? formatTimeForDb(input.end_time) : formatTimeForDb(existing.end_time);
+      let crosses = input.crosses_midnight ?? existing.crosses_midnight;
+      if (input.crosses_midnight === undefined && (input.start_time || input.end_time)) {
+        crosses = endTime <= startTime;
+      }
+      if (!crosses && endTime <= startTime) {
+        throw new AppError("Shift end time must be after start time unless it crosses midnight.", 400);
+      }
+
+      const updated = await HrmWorkforceModel.updateShift(client, id, {
+        name: input.name,
+        startTime: input.start_time ? startTime : undefined,
+        endTime: input.end_time ? endTime : undefined,
+        crossesMidnight: crosses,
+        breakMinutes: input.break_minutes,
+        graceLateMinutes: input.grace_late_minutes,
+        graceEarlyMinutes: input.grace_early_minutes,
+        isActive: input.is_active,
+      });
+      if (!updated) throw new AppError("Shift not found.", 404);
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "shift.updated",
+          entityType: "shift",
+          entityId: id,
+          oldValues: existing,
+          newValues: updated,
+        },
+        client,
+      );
+      return updated;
+    });
+  },
+
+  /* ------------------------------ Schedules ----------------------------- */
+  async listSchedules(filters: {
+    from?: string;
+    to?: string;
+    employee_id?: string;
+    status?: string;
+    page: number;
+    limit: number;
+  }) {
+    return HrmWorkforceModel.listSchedules({
+      from: filters.from,
+      to: filters.to,
+      employeeId: filters.employee_id,
+      status: filters.status,
+      page: filters.page,
+      limit: filters.limit,
+    });
+  },
+
+  async createSchedule(input: CreateScheduleInput, actor: Actor) {
+    const schedule = await withTransaction(async (client) => {
+      const employee = await HrmEmployeeModel.findById(input.employee_id, client);
+      if (!employee) throw new AppError("Employee not found.", 404);
+      if (employee.status === "terminated") {
+        throw new AppError("Cannot schedule a terminated employee.", 400);
+      }
+      const shift = await HrmWorkforceModel.findShiftById(input.shift_id, client);
+      if (!shift) throw new AppError("Shift not found.", 404);
+      if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+
+      const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, input.work_date);
+      const inserted = await HrmWorkforceModel.insertSchedule(client, {
+        employeeId: input.employee_id,
+        shiftId: shift.id,
+        workDate: input.work_date,
+        scheduledStart,
+        scheduledEnd,
+        createdBy: actor.userId,
+      });
+      if (!inserted) {
+        throw new AppError("This employee already has an active schedule on that date.", 409);
+      }
+      const detailed = await HrmWorkforceModel.findScheduleById(inserted.id, client);
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "schedule.created",
+          entityType: "schedule",
+          entityId: inserted.id,
+          newValues: detailed ?? inserted,
+        },
+        client,
+      );
+      return detailed ?? inserted;
+    });
+    return schedule;
+  },
+
+  async bulkSchedule(input: BulkScheduleInput, actor: Actor) {
+    const result = await withTransaction(async (client) => {
+      const shift = await HrmWorkforceModel.findShiftById(input.shift_id, client);
+      if (!shift) throw new AppError("Shift not found.", 404);
+      if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+
+      const uniqueDates = Array.from(new Set(input.work_dates)).sort();
+      const uniqueEmployees = Array.from(new Set(input.employee_ids));
+      let createdCount = 0;
+      let skipped = 0;
+      const createdIds: string[] = [];
+
+      for (const employeeId of uniqueEmployees) {
+        const employee = await HrmEmployeeModel.findById(employeeId, client);
+        if (!employee) throw new AppError(`Employee ${employeeId} not found.`, 404);
+        if (employee.status === "terminated") {
+          throw new AppError(`Employee ${employeeId} is terminated and cannot be scheduled.`, 400);
+        }
+        for (const workDate of uniqueDates) {
+          const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, workDate);
+          const inserted = await HrmWorkforceModel.insertSchedule(client, {
+            employeeId,
+            shiftId: shift.id,
+            workDate,
+            scheduledStart,
+            scheduledEnd,
+            createdBy: actor.userId,
+          });
+          if (inserted) {
+            createdCount += 1;
+            createdIds.push(inserted.id);
+          } else {
+            skipped += 1;
+          }
+        }
+      }
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "schedule.bulk_created",
+          entityType: "schedule",
+          entityId: null,
+          newValues: {
+            employee_ids: uniqueEmployees,
+            work_dates: uniqueDates,
+            shift_id: shift.id,
+            created: createdCount,
+            skipped,
+          },
+        },
+        client,
+      );
+      return { created: createdCount, skipped, schedule_ids: createdIds };
+    });
+    return result;
+  },
+
+  async updateSchedule(id: string, input: { shift_id?: string; work_date?: string }, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existing = await HrmWorkforceModel.findScheduleById(id, client);
+      if (!existing) throw new AppError("Schedule not found.", 404);
+      if (existing.status !== "scheduled") {
+        throw new AppError("Only active scheduled shifts can be edited.", 400);
+      }
+      const shiftId = input.shift_id ?? existing.shift_id;
+      const workDate = input.work_date ?? existing.work_date;
+      const shift = await HrmWorkforceModel.findShiftById(shiftId, client);
+      if (!shift) throw new AppError("Shift not found.", 404);
+      if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+      const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, workDate);
+
+      let updated;
+      try {
+        updated = await HrmWorkforceModel.updateSchedule(client, id, {
+          shiftId,
+          workDate,
+          scheduledStart,
+          scheduledEnd,
+        });
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          throw new AppError("This employee already has an active schedule on that date.", 409);
+        }
+        throw err;
+      }
+      if (!updated) throw new AppError("Schedule could not be updated.", 409);
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "schedule.updated",
+          entityType: "schedule",
+          entityId: id,
+          oldValues: existing,
+          newValues: updated,
+        },
+        client,
+      );
+      return updated;
+    });
+  },
+
+  async cancelSchedule(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existing = await HrmWorkforceModel.findScheduleById(id, client);
+      if (!existing) throw new AppError("Schedule not found.", 404);
+      const cancelled = await HrmWorkforceModel.cancelSchedule(client, id);
+      if (!cancelled) {
+        throw new AppError("Only an active scheduled shift can be cancelled.", 409);
+      }
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "schedule.cancelled",
+          entityType: "schedule",
+          entityId: id,
+          oldValues: existing,
+          newValues: cancelled,
+        },
+        client,
+      );
+      return cancelled;
+    });
+  },
+
+  /* ----------------------------- Attendance ----------------------------- */
+  async listAttendance(filters: {
+    from?: string;
+    to?: string;
+    employee_id?: string;
+    status?: string;
+    page: number;
+    limit: number;
+  }) {
+    return HrmWorkforceModel.listAttendance({
+      from: filters.from,
+      to: filters.to,
+      employeeId: filters.employee_id,
+      status: filters.status,
+      page: filters.page,
+      limit: filters.limit,
+    });
+  },
+
+  async createAttendance(input: CreateAttendanceInput, actor: Actor) {
+    return withTransaction(async (client) => {
+      const employee = await HrmEmployeeModel.findById(input.employee_id, client);
+      if (!employee) throw new AppError("Employee not found.", 404);
+      if (employee.joined_at && input.work_date < employee.joined_at) {
+        throw new AppError("Attendance date cannot be before the employee's joining date.", 400);
+      }
+      const existing = await HrmWorkforceModel.findAttendanceByEmployeeDate(
+        input.employee_id,
+        input.work_date,
+        client,
+      );
+      if (existing) {
+        throw new AppError("Attendance already exists for this employee on that date.", 409);
+      }
+
+      if (input.clock_out_at) {
+        const inMs = new Date(input.clock_in_at).getTime();
+        const outMs = new Date(input.clock_out_at).getTime();
+        if (outMs <= inMs) throw new AppError("Clock-out time must be after clock-in time.", 400);
+      }
+
+      const schedule = await findScheduleForAttendance(input.employee_id, input.work_date, client);
+      const computed = computeAttendanceMetrics({
+        clockInAt: input.clock_in_at,
+        clockOutAt: input.clock_out_at ?? null,
+        schedule: asMetricsSchedule(schedule),
+      });
+      const status = input.status ?? computed.status;
+      const record = await HrmWorkforceModel.insertAttendance(client, {
+        employeeId: input.employee_id,
+        scheduleId: schedule?.scheduleId ?? null,
+        workDate: input.work_date,
+        clockInAt: input.clock_in_at,
+        clockOutAt: input.clock_out_at ?? null,
+        status,
+        lateMinutes: computed.lateMinutes,
+        earlyLeaveMinutes: computed.earlyLeaveMinutes,
+        overtimeMinutes: computed.overtimeMinutes,
+        workedMinutes: computed.workedMinutes,
+        lateSeconds: computed.lateSeconds,
+        earlyLeaveSeconds: computed.earlyLeaveSeconds,
+        overtimeSeconds: computed.overtimeSeconds,
+        workedSeconds: computed.workedSeconds,
+        source: "admin",
+        note: input.note ?? null,
+        actorUserId: actor.userId,
+      });
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "attendance.created",
+          entityType: "attendance",
+          entityId: record.id,
+          newValues: record,
+          metadata: { employee_id: input.employee_id },
+        },
+        client,
+      );
+      return HrmWorkforceModel.findAttendanceById(record.id, client);
+    });
+  },
+
+  async updateAttendance(id: string, input: UpdateAttendanceInput, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existing = await HrmWorkforceModel.findAttendanceById(id, client);
+      if (!existing) throw new AppError("Attendance record not found.", 404);
+
+      const clockInAt = input.clock_in_at ?? existing.clock_in_at;
+      const clockOutAt =
+        input.clock_out_at !== undefined ? input.clock_out_at : existing.clock_out_at;
+      const clockOutForCalc = clockOutAt ?? null;
+      if (clockOutForCalc) {
+        const inMs = new Date(clockInAt).getTime();
+        const outMs = new Date(clockOutForCalc).getTime();
+        if (outMs <= inMs) throw new AppError("Clock-out time must be after clock-in time.", 400);
+      }
+
+      const schedule = await findScheduleForAttendance(existing.employee_id, existing.work_date, client);
+      const computed = computeAttendanceMetrics({
+        clockInAt,
+        clockOutAt: clockOutForCalc,
+        schedule: asMetricsSchedule(schedule),
+      });
+      const status = input.status ?? computed.status;
+      const updated = await HrmWorkforceModel.updateAttendance(client, id, {
+        scheduleId: schedule?.scheduleId ?? existing.schedule_id,
+        clockInAt,
+        clockOutAt: clockOutForCalc,
+        status,
+        lateMinutes: computed.lateMinutes,
+        earlyLeaveMinutes: computed.earlyLeaveMinutes,
+        overtimeMinutes: computed.overtimeMinutes,
+        workedMinutes: computed.workedMinutes,
+        lateSeconds: computed.lateSeconds,
+        earlyLeaveSeconds: computed.earlyLeaveSeconds,
+        overtimeSeconds: computed.overtimeSeconds,
+        workedSeconds: computed.workedSeconds,
+        source: "admin",
+        note: input.note !== undefined ? input.note : existing.note,
+        actorUserId: actor.userId,
+      });
+      if (!updated) throw new AppError("Attendance record not found.", 404);
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "attendance.updated",
+          entityType: "attendance",
+          entityId: id,
+          oldValues: existing,
+          newValues: updated,
+        },
+        client,
+      );
+      return HrmWorkforceModel.findAttendanceById(id, client);
+    });
+  },
+
+  async deleteAttendance(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existing = await HrmWorkforceModel.findAttendanceById(id, client);
+      if (!existing) throw new AppError("Attendance record not found.", 404);
+      await HrmWorkforceModel.deleteAttendance(client, id);
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "attendance.deleted",
+          entityType: "attendance",
+          entityId: id,
+          oldValues: existing,
+        },
+        client,
+      );
+      return { id };
+    });
+  },
+
+  async selfClockIn(employee: HrmEmployeeRecord, note: string | undefined, actor: Actor) {
+    const now = new Date();
+    const today = todayDhaka(now);
+    return withTransaction(async (client) => {
+      // Resolve both explicit roster rows and the employee's weekly work
+      // pattern (assigned shift + custom start/end/break + working days).
+      const calendar = await resolveScheduleCalendar(
+        employee,
+        addDays(today, -1),
+        today,
+        client,
+      );
+      const nowMs = now.getTime();
+      const candidates = calendar.days
+        .map((day) => day.resolved)
+        .filter((s): s is ResolvedSchedule => Boolean(s))
+        .filter((s) => s.status === "scheduled")
+        .filter((s) => {
+          const startMs = new Date(s.scheduledStart).getTime();
+          const endMs = new Date(s.scheduledEnd).getTime();
+          return nowMs >= startMs - 2 * 60 * 60 * 1000 && nowMs <= endMs + 2 * 60 * 60 * 1000;
+        })
+        .sort(
+          (a, b) =>
+            new Date(b.scheduledStart).getTime() - new Date(a.scheduledStart).getTime(),
+        );
+      const schedule = candidates[0];
+      if (!schedule) {
+        const config = calendar.config;
+        const hasAnyConfig = Boolean(config.workingDays || config.shift.startTime);
+        if (!hasAnyConfig) {
+          throw new AppError(
+            "Your work schedule is not configured yet. Please contact an administrator.",
+            400,
+          );
+        }
+        const todayDay = calendar.byDate.get(today);
+        if (
+          config.workingDays &&
+          todayDay &&
+          !todayDay.resolved &&
+          !todayDay.explicitActive &&
+          todayDay.patternWeeklyOff
+        ) {
+          throw new AppError("Today is not one of your scheduled working days.", 400);
+        }
+        throw new AppError("No scheduled shift is active for clock-in right now.", 400);
+      }
+
+      const workDate = schedule.workDate;
+      const existing = await HrmWorkforceModel.findAttendanceByEmployeeDate(
+        employee.id,
+        workDate,
+        client,
+      );
+      if (existing) {
+        throw new AppError("You have already clocked in for this shift.", 409);
+      }
+
+      // Materialise a concrete roster row for virtual weekly-pattern shifts so
+      // attendance, admin roster and reports share the same schedule row.
+      let scheduleId = schedule.scheduleId;
+      if (!scheduleId && schedule.shiftId) {
+        const inserted = await HrmWorkforceModel.insertSchedule(client, {
+          employeeId: employee.id,
+          shiftId: schedule.shiftId,
+          workDate,
+          scheduledStart: schedule.scheduledStart,
+          scheduledEnd: schedule.scheduledEnd,
+          createdBy: null,
+        });
+        scheduleId = inserted?.id ?? null;
+      }
+
+      const clockInAt = now.toISOString();
+      const computed = computeAttendanceMetrics({
+        clockInAt,
+        clockOutAt: null,
+        schedule: asMetricsSchedule(schedule),
+      });
+      const record = await HrmWorkforceModel.insertAttendance(client, {
+        employeeId: employee.id,
+        scheduleId,
+        workDate,
+        clockInAt,
+        clockOutAt: null,
+        status: computed.status,
+        lateMinutes: computed.lateMinutes,
+        earlyLeaveMinutes: 0,
+        overtimeMinutes: 0,
+        workedMinutes: 0,
+        lateSeconds: computed.lateSeconds,
+        earlyLeaveSeconds: 0,
+        overtimeSeconds: 0,
+        workedSeconds: 0,
+        source: "self",
+        note: note ?? null,
+        actorUserId: employee.user_id,
+      });
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          actorEmployeeId: employee.id,
+          action: "attendance.clock_in",
+          entityType: "attendance",
+          entityId: record.id,
+          newValues: record,
+        },
+        client,
+      );
+      return HrmWorkforceModel.findAttendanceById(record.id, client);
+    });
+  },
+
+  async selfClockOut(employee: HrmEmployeeRecord, note: string | undefined, actor: Actor) {
+    const now = new Date();
+    const today = todayDhaka(now);
+    return withTransaction(async (client) => {
+      const openResult = await client.query<AttendanceRecord>(
+        `SELECT * FROM attendance_records
+         WHERE employee_id = $1 AND clock_out_at IS NULL
+           AND work_date >= $2::date AND work_date <= $3::date
+         ORDER BY clock_in_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [employee.id, addDays(today, -1), today],
+      );
+      const existing = openResult.rows[0];
+      if (!existing) {
+        throw new AppError("No open clock-in was found to clock out from.", 409);
+      }
+
+      const resolved = await resolveScheduleForDate(employee, existing.work_date, client);
+      let metricsSchedule: MetricsSchedule | null = asMetricsSchedule(resolved);
+      let scheduleId = resolved?.scheduleId ?? existing.schedule_id ?? null;
+      if (!metricsSchedule && existing.schedule_id) {
+        const row = await HrmWorkforceModel.findScheduleById(existing.schedule_id, client);
+        metricsSchedule = asMetricsSchedule(row);
+        scheduleId = existing.schedule_id;
+      }
+      if (!metricsSchedule) {
+        const calendar = await resolveScheduleCalendar(
+          employee,
+          existing.work_date,
+          existing.work_date,
+          client,
+        );
+        const fallback = calendar.byDate.get(existing.work_date)?.resolved ?? null;
+        metricsSchedule = asMetricsSchedule(fallback);
+        scheduleId = fallback?.scheduleId ?? scheduleId;
+      }
+
+      const clockOutAt = now.toISOString();
+      const computed = computeAttendanceMetrics({
+        clockInAt: existing.clock_in_at,
+        clockOutAt,
+        schedule: metricsSchedule,
+      });
+      const updated = await HrmWorkforceModel.updateAttendance(client, existing.id, {
+        scheduleId,
+        clockInAt: existing.clock_in_at,
+        clockOutAt,
+        status: computed.status,
+        lateMinutes: computed.lateMinutes,
+        earlyLeaveMinutes: computed.earlyLeaveMinutes,
+        overtimeMinutes: computed.overtimeMinutes,
+        workedMinutes: computed.workedMinutes,
+        lateSeconds: computed.lateSeconds,
+        earlyLeaveSeconds: computed.earlyLeaveSeconds,
+        overtimeSeconds: computed.overtimeSeconds,
+        workedSeconds: computed.workedSeconds,
+        source: "self",
+        note: note ?? existing.note,
+        actorUserId: employee.user_id,
+      });
+      if (!updated) throw new AppError("Attendance could not be updated.", 409);
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          actorEmployeeId: employee.id,
+          action: "attendance.clock_out",
+          entityType: "attendance",
+          entityId: existing.id,
+          oldValues: existing,
+          newValues: updated,
+        },
+        client,
+      );
+      return HrmWorkforceModel.findAttendanceById(existing.id, client);
+    });
+  },
+
+  /* ------------------------------- Holidays ------------------------------ */
+  async listHolidays(filters: { from?: string; to?: string; year?: number }) {
+    let from = filters.from;
+    let to = filters.to;
+    if (!from && !to && filters.year) {
+      from = `${filters.year}-01-01`;
+      to = `${filters.year}-12-31`;
+    }
+    return HrmWorkforceModel.listHolidays({ from, to });
+  },
+
+  async createHoliday(input: CreateHolidayInput, actor: Actor) {
+    try {
+      return await withTransaction(async (client) => {
+        const created = await HrmWorkforceModel.createHoliday(client, {
+          holidayDate: input.holiday_date,
+          name: input.name,
+          isPaid: input.is_paid,
+          note: input.note ?? null,
+          createdBy: actor.userId,
+        });
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "holiday.created",
+            entityType: "holiday",
+            entityId: created.id,
+            newValues: created,
+          },
+          client,
+        );
+        return created;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new AppError("A holiday already exists on that date.", 409);
+      }
+      throw err;
+    }
+  },
+
+  async updateHoliday(id: string, input: UpdateHolidayInput, actor: Actor) {
+    try {
+      return await withTransaction(async (client) => {
+        const existingResult = await client.query<HolidayRecord>(
+          "SELECT * FROM holidays WHERE id = $1 LIMIT 1 FOR UPDATE",
+          [id],
+        );
+        const existing = existingResult.rows[0];
+        if (!existing) throw new AppError("Holiday not found.", 404);
+        const updated = await HrmWorkforceModel.updateHoliday(client, id, {
+          holidayDate: input.holiday_date,
+          name: input.name,
+          isPaid: input.is_paid,
+          note: input.note,
+        });
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "holiday.updated",
+            entityType: "holiday",
+            entityId: id,
+            oldValues: existing,
+            newValues: updated,
+          },
+          client,
+        );
+        return updated;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new AppError("A holiday already exists on that date.", 409);
+      }
+      throw err;
+    }
+  },
+
+  async deleteHoliday(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existingResult = await client.query<HolidayRecord>(
+        "SELECT * FROM holidays WHERE id = $1 LIMIT 1",
+        [id],
+      );
+      const existing = existingResult.rows[0];
+      if (!existing) throw new AppError("Holiday not found.", 404);
+      await HrmWorkforceModel.deleteHoliday(client, id);
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "holiday.deleted",
+          entityType: "holiday",
+          entityId: id,
+          oldValues: existing,
+        },
+        client,
+      );
+      return { id };
+    });
+  },
+
+  /* ------------------------- Special working days ----------------------- */
+  async listSpecialWorkingDays(filters: { from?: string; to?: string; year?: number }) {
+    let from = filters.from;
+    let to = filters.to;
+    if (!from && !to && filters.year) {
+      from = `${filters.year}-01-01`;
+      to = `${filters.year}-12-31`;
+    }
+    return HrmWorkforceModel.listSpecialWorkingDays({ from, to });
+  },
+
+  async createSpecialWorkingDay(input: CreateSpecialWorkingDayInput, actor: Actor) {
+    try {
+      return await withTransaction(async (client) => {
+        const created = await HrmWorkforceModel.createSpecialWorkingDay(client, {
+          workDate: input.work_date,
+          name: input.name,
+          note: input.note ?? null,
+          createdBy: actor.userId,
+        });
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "special_working_day.created",
+            entityType: "special_working_day",
+            entityId: created.id,
+            newValues: created,
+          },
+          client,
+        );
+        return created;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new AppError("A special working day already exists on that date.", 409);
+      }
+      throw err;
+    }
+  },
+
+  async updateSpecialWorkingDay(
+    id: string,
+    input: UpdateSpecialWorkingDayInput,
+    actor: Actor,
+  ) {
+    try {
+      return await withTransaction(async (client) => {
+        const existingResult = await client.query<SpecialWorkingDayRecord>(
+          "SELECT * FROM special_working_days WHERE id = $1 LIMIT 1 FOR UPDATE",
+          [id],
+        );
+        const existing = existingResult.rows[0];
+        if (!existing) throw new AppError("Special working day not found.", 404);
+        const updated = await HrmWorkforceModel.updateSpecialWorkingDay(client, id, {
+          workDate: input.work_date,
+          name: input.name,
+          note: input.note,
+        });
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "special_working_day.updated",
+            entityType: "special_working_day",
+            entityId: id,
+            oldValues: existing,
+            newValues: updated,
+          },
+          client,
+        );
+        return updated;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        throw new AppError("A special working day already exists on that date.", 409);
+      }
+      throw err;
+    }
+  },
+
+  async deleteSpecialWorkingDay(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existingResult = await client.query<SpecialWorkingDayRecord>(
+        "SELECT * FROM special_working_days WHERE id = $1 LIMIT 1",
+        [id],
+      );
+      const existing = existingResult.rows[0];
+      if (!existing) throw new AppError("Special working day not found.", 404);
+      await HrmWorkforceModel.deleteSpecialWorkingDay(client, id);
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "special_working_day.deleted",
+          entityType: "special_working_day",
+          entityId: id,
+          oldValues: existing,
+        },
+        client,
+      );
+      return { id };
+    });
+  },
+};

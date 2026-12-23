@@ -42,6 +42,7 @@ router.post(
 );
 
 // Authenticated User Profile & Password
+router.post("/heartbeat", requireAuth, AuthController.heartbeat);
 router.get("/me", requireAuth, AuthController.me);
 router.patch("/me", requireAuth, validateRequest({ body: updateMeBodySchema }), AuthController.updateMe);
 router.patch(

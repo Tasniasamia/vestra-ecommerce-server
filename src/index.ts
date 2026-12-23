@@ -20,6 +20,7 @@ import { ProductModel } from "./models/product.model";
 import { SiteSettingsModel } from "./models/site-settings.model";
 import { TranslationModel } from "./models/translation.model";
 import { UserModel } from "./models/user.model";
+import { HrmSchema } from "./models/hrm/schema.model";
 
 async function start() {
   try {
@@ -47,6 +48,8 @@ async function start() {
     await ImageStandardModel.ensureTable();
     await ImageStandardModel.seedDefaults();
     await ImageComplianceModel.ensureTable();
+    await HrmSchema.ensureTables();
+    await HrmSchema.seedDefaults();
     app.listen(env.PORT, () => {
       console.log(`VESTRA API running on http://localhost:${env.PORT}/api/v1`);
     });

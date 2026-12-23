@@ -1,9 +1,13 @@
 import type { Request, Response } from "express";
+import crypto from "crypto";
 import { env } from "../config/env";
 import { UserModel, toSafeUser } from "../models/user.model";
 import { OtpModel } from "../models/otp.model";
 import { TokenModel } from "../models/token.model";
 import { PermissionModel } from "../models/permission.model";
+import { HrmEmployeeModel } from "../models/hrm/employee.model";
+import { HrmActivityModel } from "../models/hrm/activity.model";
+import { HrmAuditService } from "../services/hrm/audit.service";
 import { sendOtpEmail } from "../services/mail.service";
 import { AppError } from "../utils/AppError";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -101,26 +105,63 @@ async function validateOtpOrThrow(
   return record;
 }
 
-async function issueAuthSession(user: UserRecord, req: Request) {
-  const payload = { sub: user.id, email: user.email, role: user.role };
+async function issueAuthSession(
+  user: UserRecord,
+  req: Request,
+  options: { sessionId?: string; rotateSession?: boolean } = {},
+) {
+  const sessionId = options.sessionId || crypto.randomUUID();
+  const payload = { sub: user.id, email: user.email, role: user.role, sid: sessionId };
   const accessToken = signAccessToken(payload);
   const refreshToken = signRefreshToken(payload);
 
   const accessMeta = getTokenExpiryMeta(accessToken);
   const refreshMeta = getTokenExpiryMeta(refreshToken);
+  const refreshTokenHash = sha256(refreshToken);
 
   await TokenModel.save({
     userId: user.id,
-    tokenHash: sha256(refreshToken),
+    tokenHash: refreshTokenHash,
     userAgent: req.headers["user-agent"],
     ipAddress: req.ip,
     expiresDays: Math.max(1, Math.ceil(refreshMeta.expiresIn / 86400)),
   });
 
+  // Track login session duration and active usage separately.
+  try {
+    const employee =
+      user.role === "employee" ? await HrmEmployeeModel.findByUserId(user.id) : null;
+    if (options.rotateSession && options.sessionId) {
+      await HrmActivityModel.rotateSessionToken({
+        sessionId,
+        userId: user.id,
+        newRefreshTokenHash: refreshTokenHash,
+        employeeId: employee?.id ?? null,
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers["user-agent"] ? String(req.headers["user-agent"]) : null,
+      });
+    } else {
+      await HrmActivityModel.createSession({
+        id: sessionId,
+        userId: user.id,
+        employeeId: employee?.id ?? null,
+        refreshTokenHash,
+        ipAddress: req.ip ?? null,
+        userAgent: req.headers["user-agent"] ? String(req.headers["user-agent"]) : null,
+      });
+    }
+  } catch (err) {
+    console.error(
+      "Failed to record login activity session:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+
   const permissions =
     user.role === "employee" ? await PermissionModel.listByUser(user.id) : [];
 
   return {
+    sessionId,
     accessToken,
     refreshToken,
     accessTokenExpiresIn: accessMeta.expiresIn,
@@ -277,6 +318,20 @@ export const AuthController = {
 
     await UserModel.updateLastLogin(user.id);
     const session = await issueAuthSession(user, req);
+    const employee =
+      user.role === "employee" ? await HrmEmployeeModel.findByUserId(user.id) : null;
+    await HrmAuditService.record({
+      actorUserId: user.id,
+      actorEmployeeId: employee?.id ?? null,
+      actorName: user.full_name,
+      actorEmail: user.email,
+      action: "auth.login",
+      entityType: "session",
+      entityId: session.sessionId,
+      metadata: { session_id: session.sessionId },
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers["user-agent"] ? String(req.headers["user-agent"]) : null,
+    });
 
     return res.status(200).json({
       success: true,
@@ -307,7 +362,10 @@ export const AuthController = {
     }
 
     await TokenModel.revoke(tokenHash);
-    const session = await issueAuthSession(user, req);
+    const session = await issueAuthSession(user, req, {
+      sessionId: decoded.sid,
+      rotateSession: Boolean(decoded.sid),
+    });
 
     return res.status(200).json({
       success: true,
@@ -316,13 +374,69 @@ export const AuthController = {
     });
   }),
 
-  /** Revoke current refresh token */
+  /** Revoke current refresh token and close the tracked activity session */
   logout: asyncHandler(async (req: Request, res: Response) => {
     const { refreshToken } = req.body as RefreshInput;
-    await TokenModel.revoke(sha256(refreshToken));
+    const tokenHash = sha256(refreshToken);
+    await TokenModel.revoke(tokenHash);
+    try {
+      const closed = await HrmActivityModel.closeSessionByTokenHash(tokenHash, "logout");
+      if (closed) {
+        const durationSeconds = Math.max(
+          0,
+          Math.floor(
+            (new Date(closed.logout_at ?? new Date()).getTime() -
+              new Date(closed.login_at).getTime()) /
+              1000,
+          ),
+        );
+        await HrmAuditService.record({
+          actorUserId: closed.user_id,
+          actorEmployeeId: closed.employee_id,
+          action: "auth.logout",
+          entityType: "session",
+          entityId: closed.id,
+          metadata: {
+            session_id: closed.id,
+            duration_seconds: durationSeconds,
+            active_seconds: closed.active_seconds,
+          },
+          ipAddress: req.ip ?? null,
+          userAgent: req.headers["user-agent"] ? String(req.headers["user-agent"]) : null,
+        });
+      }
+    } catch (err) {
+      console.error("Failed to close activity session:", err instanceof Error ? err.message : err);
+    }
     return res.status(200).json({
       success: true,
       message: "Logged out successfully.",
+    });
+  }),
+
+  /**
+   * Active usage heartbeat. The frontend sends this only while the user is
+   * actively interacting; session duration is tracked separately from login/logout.
+   */
+  heartbeat: asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = req.user?.sid;
+    if (!sessionId || !req.user) {
+      return res.status(200).json({ success: true, data: { tracked: false } });
+    }
+    const active = (req.body as { active?: boolean } | undefined)?.active !== false;
+    const session = await HrmActivityModel.touchSession({
+      sessionId,
+      userId: req.user.sub,
+      active,
+    });
+    return res.status(200).json({
+      success: true,
+      data: {
+        tracked: Boolean(session),
+        session_id: sessionId,
+        active_seconds: session?.active_seconds ?? null,
+        last_seen_at: session?.last_seen_at ?? null,
+      },
     });
   }),
 
@@ -332,12 +446,15 @@ export const AuthController = {
     if (!user) throw new AppError("User not found.", 404);
     const permissions =
       user.role === "employee" ? await PermissionModel.listByUser(user.id) : [];
+    const employee =
+      user.role === "employee" ? await HrmEmployeeModel.findByUserId(user.id) : null;
 
     return res.status(200).json({
       success: true,
       data: {
         user: toSafeUser(user),
         permissions,
+        employee,
       },
     });
   }),
@@ -372,6 +489,7 @@ export const AuthController = {
     const newHash = await hashPassword(new_password);
     await UserModel.updatePassword(user.id, newHash);
     await TokenModel.revokeAllForUser(user.id);
+    await HrmActivityModel.closeSessionsForUser(user.id, "admin").catch(() => undefined);
 
     return res.status(200).json({
       success: true,
@@ -453,17 +571,44 @@ export const AuthController = {
     const id = req.params.id as string;
     const body = req.body as UpdateMemberInput;
 
+    const existing = await UserModel.findById(id);
+    if (!existing) throw new AppError("User not found.", 404);
+
+    if (
+      id === req.user!.sub &&
+      ((body.role !== undefined && body.role !== existing.role) || body.isActive === false)
+    ) {
+      throw new AppError("You cannot change your own role or deactivate your own account.", 400);
+    }
+
     const updated = await UserModel.updateByAdmin(id, body);
     if (!updated) throw new AppError("User not found.", 404);
 
-    if (body.isActive === false) {
+    const roleChanged = body.role !== undefined && body.role !== existing.role;
+    const activeChanged = body.isActive !== undefined && body.isActive !== existing.is_active;
+    if (roleChanged || activeChanged || body.isActive === false) {
       await TokenModel.revokeAllForUser(id);
+      await HrmActivityModel.closeSessionsForUser(id, "admin").catch(() => undefined);
     }
+
+    await HrmAuditService.record(
+      HrmAuditService.fromRequest(req, {
+        action: "user.member_updated",
+        entityType: "user",
+        entityId: id,
+        oldValues: { role: existing.role, is_active: existing.is_active, is_verified: existing.is_verified },
+        newValues: { role: updated.role, is_active: updated.is_active, is_verified: updated.is_verified },
+        metadata: { role_changed: roleChanged, active_changed: activeChanged },
+      }),
+    );
+
+    const permissions =
+      updated.role === "employee" ? await PermissionModel.listByUser(updated.id) : [];
 
     return res.status(200).json({
       success: true,
       message: "User updated successfully.",
-      data: { user: toSafeUser(updated) },
+      data: { user: toSafeUser(updated), permissions },
     });
   }),
 

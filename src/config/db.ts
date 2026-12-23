@@ -1,5 +1,8 @@
-import { Pool, type QueryResult, type QueryResultRow } from "pg";
+import { Pool, types as pgTypes, type PoolClient, type QueryResult, type QueryResultRow } from "pg";
 import { env } from "./env";
+
+// Preserve PostgreSQL DATE values as YYYY-MM-DD strings instead of local-time Date objects.
+pgTypes.setTypeParser(1082, (value: string) => value);
 
 function normalizeConnectionString(rawUrl: string): string {
   try {
@@ -32,6 +35,35 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   params?: unknown[],
 ): Promise<QueryResult<T>> {
   return pool.query<T>(text, params);
+}
+
+/** Run a callback inside a single PostgreSQL transaction, always releasing the client. */
+export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      /* ignore rollback failure */
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Run a query on either the shared pool or an active transaction client. */
+export function runQuery<T extends QueryResultRow = QueryResultRow>(
+  client: PoolClient | undefined,
+  text: string,
+  params?: unknown[],
+): Promise<QueryResult<T>> {
+  return client ? client.query<T>(text, params) : query<T>(text, params);
 }
 
 export async function verifyDatabaseConnection(retries = 3): Promise<void> {
