@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { PaymentController } from "../controllers/payment.controller";
-import { requireAuth, requireRole } from "../middlewares/auth.middleware";
+import { requireAuth, requirePermission } from "../middlewares/auth.middleware";
 
 const router = Router();
 
@@ -11,7 +11,7 @@ router.post("/webhook/sslcommerz", PaymentController.sslCommerzIpn);
 // Checkout & payment queries (auth)
 router.post("/checkout", requireAuth, PaymentController.checkout);
 router.get("/", requireAuth, PaymentController.myPayments);
-router.get("/admin", requireAuth, requireRole("admin"), PaymentController.listAdmin);
+router.get("/admin", requireAuth, requirePermission("orders", "view"), PaymentController.listAdmin);
 router.get("/user", requireAuth, PaymentController.listUser);
 router.get("/verify-session", PaymentController.verifyStripeSession);
 router.get("/verify-sslcommerz", PaymentController.verifySslCommerzSession);

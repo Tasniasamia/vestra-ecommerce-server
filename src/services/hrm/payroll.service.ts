@@ -5,6 +5,7 @@ import { HrmEmployeeModel } from "../../models/hrm/employee.model";
 import {
   HrmPayrollModel,
   type PayrollItemRecord,
+  type PayrollPayoutRecord,
   type PayrollPolicyRecord,
   type PayrollRunRecord,
 } from "../../models/hrm/payroll.model";
@@ -174,6 +175,7 @@ async function recalculateRunInTransaction(
       schedule_break_minutes: emp.schedule_break_minutes ?? null,
       schedule_crosses_midnight: emp.schedule_crosses_midnight ?? null,
       work_location: null,
+      present_address: null,
       termination_date: emp.termination_date,
       created_by: null,
       updated_by: null,
@@ -240,10 +242,13 @@ async function recalculateRunInTransaction(
         };
       }),
       leaves: leaves.map((l) => ({
+        id: l.id,
         startDate: l.start_date,
         endDate: l.end_date,
         isPaid: l.is_paid,
         leaveTypeName: l.leave_type_name,
+        isPartialDay: Boolean(l.is_partial_day),
+        partialHours: l.partial_hours !== null && l.partial_hours !== undefined ? Number(l.partial_hours) : null,
       })),
       holidays: holidaySnapshots,
       specialWorkingDays: specialWorkingDaySnapshots,
@@ -299,7 +304,7 @@ async function recalculateRunInTransaction(
 
 async function getRunDetailOrThrow(id: string) {
   const run = await HrmPayrollModel.findRunById(id);
-  if (!run) throw new AppError("Payroll run not found.", 404);
+  if (!run || run.archived_at) throw new AppError("Payroll run not found.", 404);
   const [policy, items, adjustments, payouts] = await Promise.all([
     HrmPayrollModel.findPolicyById(run.policy_version_id),
     HrmPayrollModel.listItems(id),
@@ -317,7 +322,7 @@ async function getRunDetailOrThrow(id: string) {
 
 async function getPayoutDetailOrThrow(id: string) {
   const payout = await HrmPayrollModel.findPayoutWithDetails(id);
-  if (!payout) throw new AppError("Payout not found.", 404);
+  if (!payout || payout.archived_at) throw new AppError("Payout not found.", 404);
   const ledger = await HrmPayrollModel.listPayoutLedger(id);
   return { payout, ledger };
 }
@@ -488,7 +493,7 @@ export const HrmPayrollService = {
   async calculateRun(id: string, actor: Actor) {
     await withTransaction(async (client) => {
       const run = await HrmPayrollModel.findRunForUpdate(client, id);
-      if (!run) throw new AppError("Payroll run not found.", 404);
+      if (!run || run.archived_at) throw new AppError("Payroll run not found.", 404);
       if (run.status !== "draft" && run.status !== "calculated") {
         throw new AppError(
           `Payroll run cannot be calculated while its status is '${run.status}'.`,
@@ -519,7 +524,7 @@ export const HrmPayrollService = {
   async approveRun(id: string, actor: Actor) {
     const result = await withTransaction(async (client) => {
       const run = await HrmPayrollModel.findRunForUpdate(client, id);
-      if (!run) throw new AppError("Payroll run not found.", 404);
+      if (!run || run.archived_at) throw new AppError("Payroll run not found.", 404);
       if (run.status !== "calculated") {
         throw new AppError("Only a calculated payroll run can be approved.", 409);
       }
@@ -573,7 +578,7 @@ export const HrmPayrollService = {
   async cancelRun(id: string, actor: Actor) {
     await withTransaction(async (client) => {
       const run = await HrmPayrollModel.findRunForUpdate(client, id);
-      if (!run) throw new AppError("Payroll run not found.", 404);
+      if (!run || run.archived_at) throw new AppError("Payroll run not found.", 404);
       if (run.status === "paid") {
         throw new AppError("A paid payroll run cannot be cancelled.", 409);
       }
@@ -607,6 +612,158 @@ export const HrmPayrollService = {
     return getRunDetailOrThrow(id);
   },
 
+  /**
+   * Admin-only removal of a payroll run.
+   * - No completed payment (no paid payout / ledger entry): safely hard-delete
+   *   the run with its items, adjustments and non-paid payouts. Employee,
+   *   attendance, leave and salary history are untouched.
+   * - Completed payments exist: preserve the paid payouts + ledger as an audit
+   *   trail and archive the run so it disappears from active payroll lists and
+   *   no longer blocks the period. Any still-pending payouts are cancelled.
+   */
+  async deleteRun(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const run = await HrmPayrollModel.findRunForUpdate(client, id);
+      if (!run) throw new AppError("Payroll run not found.", 404);
+      if (run.archived_at) {
+        throw new AppError("Payroll run has already been deleted/archived.", 409);
+      }
+
+      const payoutsRes = await client.query<
+        PayrollPayoutRecord & { ledger_entries: number }
+      >(
+        `SELECT pp.*,
+                (SELECT COUNT(*)::int FROM payout_ledger_entries l WHERE l.payout_id = pp.id) AS ledger_entries
+         FROM payroll_payouts pp
+         WHERE pp.payroll_run_id = $1
+         FOR UPDATE OF pp`,
+        [id],
+      );
+      const payouts = payoutsRes.rows;
+      const ledgerCountRes = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count
+         FROM payout_ledger_entries l
+         JOIN payroll_payouts pp ON pp.id = l.payout_id
+         WHERE pp.payroll_run_id = $1`,
+        [id],
+      );
+      const ledgerCount = Number(ledgerCountRes.rows[0]?.count ?? 0);
+      const paidPayouts = payouts.filter((p) => p.status === "paid");
+      const hasCompletedPayment =
+        paidPayouts.length > 0 || ledgerCount > 0 || payouts.some((p) => p.ledger_entries > 0);
+
+      if (hasCompletedPayment) {
+        // Cancel pending payouts only; paid payouts and ledger entries remain.
+        const pendingPayouts = payouts.filter((p) => p.status === "pending");
+        for (const pending of pendingPayouts) {
+          const provider = getPayoutProvider(pending.provider);
+          try {
+            await provider.cancelPayout({
+              payoutId: pending.id,
+              reason: `Payroll run ${run.period_year}-${String(run.period_month).padStart(2, "0")} archived by admin`,
+            });
+          } catch (err) {
+            throw new AppError(
+              err instanceof Error
+                ? err.message
+                : "Pending payout could not be cancelled with the payment provider.",
+              409,
+            );
+          }
+          await client.query(
+            `UPDATE payroll_payouts
+             SET status = 'cancelled', approved_by = $2,
+                 note = COALESCE(NULLIF(note, ''), 'Cancelled because payroll run was archived'),
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'pending'`,
+            [pending.id, actor.userId],
+          );
+        }
+        const archived = await HrmPayrollModel.archiveRun(client, id, actor.userId);
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "payroll_run.archived",
+            entityType: "payroll_run",
+            entityId: id,
+            oldValues: run,
+            newValues: archived,
+            metadata: {
+              reason: "Completed payments preserved for audit trail",
+              paid_payouts_preserved: paidPayouts.length,
+              ledger_entries_preserved: ledgerCount,
+              pending_payouts_cancelled: pendingPayouts.length,
+              paid_payout_ids: paidPayouts.map((p) => p.id),
+            },
+          },
+          client,
+        );
+        return {
+          id,
+          mode: "archived" as const,
+          paid_payouts_preserved: paidPayouts.length,
+          ledger_entries_preserved: ledgerCount,
+          pending_payouts_cancelled: pendingPayouts.length,
+        };
+      }
+
+      // No completed payments: safe hard delete in FK order.
+      const adjustments = await HrmPayrollModel.listAdjustments(id, client);
+      const itemCountRes = await client.query<{ count: string }>(
+        "SELECT COUNT(*)::text AS count FROM payroll_items WHERE payroll_run_id = $1",
+        [id],
+      );
+      const itemCount = Number(itemCountRes.rows[0]?.count ?? 0);
+
+      await client.query(
+        `DELETE FROM payout_ledger_entries
+         WHERE payout_id IN (SELECT id FROM payroll_payouts WHERE payroll_run_id = $1)`,
+        [id],
+      );
+      await client.query("DELETE FROM payroll_payouts WHERE payroll_run_id = $1", [id]);
+      await client.query("DELETE FROM payroll_adjustments WHERE payroll_run_id = $1", [id]);
+      await client.query("DELETE FROM payroll_items WHERE payroll_run_id = $1", [id]);
+      const deleted = await client.query("DELETE FROM payroll_runs WHERE id = $1", [id]);
+      if (!deleted.rowCount) throw new AppError("Payroll run could not be deleted.", 409);
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "payroll_run.deleted",
+          entityType: "payroll_run",
+          entityId: id,
+          oldValues: run,
+          metadata: {
+            items_deleted: itemCount,
+            adjustments_deleted: adjustments.length,
+            payouts_deleted: payouts.length,
+            payouts: payouts.map((p) => ({
+              id: p.id,
+              status: p.status,
+              amount: p.amount,
+              employee_id: p.employee_id,
+            })),
+            adjustments: adjustments.map((a) => ({
+              id: a.id,
+              employee_id: a.employee_id,
+              kind: a.kind,
+              label: a.label,
+              amount: a.amount,
+            })),
+          },
+        },
+        client,
+      );
+      return {
+        id,
+        mode: "deleted" as const,
+        items_deleted: itemCount,
+        adjustments_deleted: adjustments.length,
+        payouts_deleted: payouts.length,
+      };
+    });
+  },
+
   /* ----------------------------- Adjustments ---------------------------- */
   async addAdjustment(
     runId: string,
@@ -618,7 +775,7 @@ export const HrmPayrollService = {
 
     await withTransaction(async (client) => {
       const run = await HrmPayrollModel.findRunForUpdate(client, runId);
-      if (!run) throw new AppError("Payroll run not found.", 404);
+      if (!run || run.archived_at) throw new AppError("Payroll run not found.", 404);
       if (run.status !== "calculated") {
         throw new AppError(
           "Adjustments can only be added while the payroll run is in calculated status.",
@@ -683,7 +840,7 @@ export const HrmPayrollService = {
   async deleteAdjustment(runId: string, adjustmentId: string, actor: Actor) {
     await withTransaction(async (client) => {
       const run = await HrmPayrollModel.findRunForUpdate(client, runId);
-      if (!run) throw new AppError("Payroll run not found.", 404);
+      if (!run || run.archived_at) throw new AppError("Payroll run not found.", 404);
       if (run.status !== "calculated") {
         throw new AppError(
           "Adjustments can only be removed while the payroll run is in calculated status.",
@@ -741,9 +898,12 @@ export const HrmPayrollService = {
 
     await withTransaction(async (client) => {
       const itemResult = await client.query<
-        PayrollItemRecord & { run_status: PayrollRunRecord["status"] }
+        PayrollItemRecord & {
+          run_status: PayrollRunRecord["status"];
+          run_archived_at: string | null;
+        }
       >(
-        `SELECT pi.*, r.status AS run_status
+        `SELECT pi.*, r.status AS run_status, r.archived_at AS run_archived_at
          FROM payroll_items pi
          JOIN payroll_runs r ON r.id = pi.payroll_run_id
          WHERE pi.id = $1
@@ -752,6 +912,9 @@ export const HrmPayrollService = {
       );
       const item = itemResult.rows[0];
       if (!item) throw new AppError("Payroll item not found.", 404);
+      if (item.run_archived_at) {
+        throw new AppError("Payroll run has been archived and cannot accept new payouts.", 409);
+      }
 
       const existingByKey = await HrmPayrollModel.findPayoutByIdempotencyKey(idempotencyKey, client);
       if (existingByKey) {
@@ -914,6 +1077,9 @@ export const HrmPayrollService = {
     await withTransaction(async (client) => {
       const payout = await HrmPayrollModel.findPayoutForUpdate(client, id);
       if (!payout) throw new AppError("Payout not found.", 404);
+      if (payout.archived_at) {
+        throw new AppError("Payout has been archived and cannot be modified.", 409);
+      }
       if (payout.status === "paid") {
         throw new AppError("Payout has already been marked paid.", 409);
       }
@@ -1014,6 +1180,9 @@ export const HrmPayrollService = {
     await withTransaction(async (client) => {
       const payout = await HrmPayrollModel.findPayoutForUpdate(client, id);
       if (!payout) throw new AppError("Payout not found.", 404);
+      if (payout.archived_at) {
+        throw new AppError("Payout has been archived and cannot be modified.", 409);
+      }
       if (payout.status !== "pending") {
         throw new AppError("Only pending payouts can be cancelled.", 409);
       }
@@ -1034,6 +1203,95 @@ export const HrmPayrollService = {
       );
     });
     return getPayoutDetailOrThrow(id);
+  },
+
+  /**
+   * Admin-only removal of an individual payout.
+   * - Paid payout / existing ledger entries: preserve the transaction and
+   *   ledger as an audit trail by archiving the payout so it disappears from
+   *   active payout lists/totals and never triggers another payment.
+   * - Pending / failed / cancelled payout with no ledger: cancel any pending
+   *   provider instruction, then hard-delete the payout record safely.
+   */
+  async deletePayout(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const payout = await HrmPayrollModel.findPayoutForUpdate(client, id);
+      if (!payout) throw new AppError("Payout not found.", 404);
+      if (payout.archived_at) {
+        throw new AppError("Payout has already been deleted/archived.", 409);
+      }
+      const ledgerRes = await client.query<Record<string, unknown>>(
+        "SELECT * FROM payout_ledger_entries WHERE payout_id = $1 ORDER BY id ASC FOR UPDATE",
+        [id],
+      );
+      const ledger = ledgerRes.rows;
+      const hasCompletedPayment = payout.status === "paid" || ledger.length > 0;
+
+      if (hasCompletedPayment) {
+        const archived = await HrmPayrollModel.archivePayout(client, id, actor.userId);
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "payroll_payout.archived",
+            entityType: "payroll_payout",
+            entityId: id,
+            oldValues: payout,
+            newValues: archived,
+            metadata: {
+              reason: "Completed payment preserved for audit trail",
+              ledger_entries_preserved: ledger.length,
+              provider_reference: payout.provider_reference,
+              amount: payout.amount,
+              currency: payout.currency,
+            },
+          },
+          client,
+        );
+        return {
+          id,
+          mode: "archived" as const,
+          ledger_entries_preserved: ledger.length,
+          amount: payout.amount,
+          currency: payout.currency,
+        };
+      }
+
+      if (payout.status === "pending") {
+        const provider = getPayoutProvider(payout.provider);
+        try {
+          await provider.cancelPayout({ payoutId: payout.id, reason: "Deleted by administrator" });
+        } catch (err) {
+          throw new AppError(
+            err instanceof Error
+              ? err.message
+              : "Pending payout could not be cancelled with the payment provider.",
+            409,
+          );
+        }
+      }
+
+      await client.query("DELETE FROM payout_ledger_entries WHERE payout_id = $1", [id]);
+      const deleted = await HrmPayrollModel.deletePayout(client, id);
+      if (!deleted) throw new AppError("Payout could not be deleted.", 409);
+
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "payroll_payout.deleted",
+          entityType: "payroll_payout",
+          entityId: id,
+          oldValues: payout,
+          metadata: {
+            payroll_item_id: payout.payroll_item_id,
+            payroll_run_id: payout.payroll_run_id,
+            amount: payout.amount,
+            status: payout.status,
+          },
+        },
+        client,
+      );
+      return { id, mode: "deleted" as const };
+    });
   },
 
   /* --------------------------- Employee payslips ------------------------- */

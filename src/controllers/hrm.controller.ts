@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { HrmDepartmentService } from "../services/hrm/department.service";
 import { HrmEmployeeService } from "../services/hrm/employee.service";
 import { HrmLeaveService } from "../services/hrm/leave.service";
 import { HrmPayrollService } from "../services/hrm/payroll.service";
@@ -12,6 +13,7 @@ import type {
   BulkScheduleInput,
   CreateAdminLeaveRequestInput,
   CreateAttendanceInput,
+  CreateDepartmentInput,
   CreateEmployeeInput,
   CreateHolidayInput,
   CreateLeaveTypeInput,
@@ -28,6 +30,7 @@ import type {
   SalaryRevisionInput,
   SettlePayoutInput,
   UpdateAttendanceInput,
+  UpdateDepartmentInput,
   UpdateEmployeeInput,
   UpdateHolidayInput,
   UpdateLeaveTypeInput,
@@ -57,6 +60,7 @@ import {
   listEmployeesQuerySchema,
   listHolidaysQuerySchema,
   listSpecialWorkingDaysQuerySchema,
+  listDepartmentsQuerySchema,
   listLeaveRequestsQuerySchema,
   listPayrollRunsQuerySchema,
   listPayoutsQuerySchema,
@@ -158,6 +162,11 @@ export const HrmController = {
     return res.status(200).json({ success: true, data: { employees } });
   }),
 
+  nextEmployeeCode: asyncHandler(async (_req: Request, res: Response) => {
+    const employeeCode = await HrmEmployeeService.previewEmployeeCode();
+    return res.status(200).json({ success: true, data: { employee_code: employeeCode } });
+  }),
+
   getEmployee: asyncHandler(async (req: Request, res: Response) => {
     const id = req.params.id as string;
     const detail = await HrmEmployeeService.getDetail(id);
@@ -234,6 +243,44 @@ export const HrmController = {
     });
   }),
 
+  /* ------------------------------ Departments --------------------------- */
+  listDepartments: asyncHandler(async (req: Request, res: Response) => {
+    const query = listDepartmentsQuerySchema.parse(req.query);
+    const departments = await HrmDepartmentService.list(query.include_inactive);
+    return res.status(200).json({ success: true, data: { departments } });
+  }),
+
+  createDepartment: asyncHandler(async (req: Request, res: Response) => {
+    const body = req.body as CreateDepartmentInput;
+    const department = await HrmDepartmentService.create(body, getActor(req));
+    return res.status(201).json({
+      success: true,
+      message: "Department created successfully.",
+      data: { department },
+    });
+  }),
+
+  updateDepartment: asyncHandler(async (req: Request, res: Response) => {
+    const id = req.params.id as string;
+    const body = req.body as UpdateDepartmentInput;
+    const department = await HrmDepartmentService.update(id, body, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message: "Department updated successfully.",
+      data: { department },
+    });
+  }),
+
+  deleteDepartment: asyncHandler(async (req: Request, res: Response) => {
+    const id = req.params.id as string;
+    const result = await HrmDepartmentService.remove(id, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message: "Department deleted successfully.",
+      data: { result },
+    });
+  }),
+
   /* -------------------------------- Shifts ------------------------------ */
   listShifts: asyncHandler(async (req: Request, res: Response) => {
     const activeOnly = String(req.query.active_only ?? "") === "true";
@@ -259,6 +306,19 @@ export const HrmController = {
       success: true,
       message: "Shift updated successfully.",
       data: { shift },
+    });
+  }),
+
+  deleteShift: asyncHandler(async (req: Request, res: Response) => {
+    const id = req.params.id as string;
+    const result = await HrmWorkforceService.deleteShift(id, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message:
+        result.mode === "deactivated"
+          ? "Shift has historical or employee references and was deactivated instead of deleted."
+          : "Shift deleted successfully.",
+      data: { result },
     });
   }),
 
@@ -703,6 +763,19 @@ export const HrmController = {
     });
   }),
 
+  deletePayrollRun: asyncHandler(async (req: Request, res: Response) => {
+    const id = req.params.id as string;
+    const result = await HrmPayrollService.deleteRun(id, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message:
+        result.mode === "archived"
+          ? "Payroll run archived; completed payments were preserved for audit."
+          : "Payroll run deleted successfully.",
+      data: { result },
+    });
+  }),
+
   addPayrollAdjustment: asyncHandler(async (req: Request, res: Response) => {
     const runId = req.params.id as string;
     const body = req.body as CreatePayrollAdjustmentInput;
@@ -784,6 +857,19 @@ export const HrmController = {
       success: true,
       message: "Payout cancelled successfully.",
       data: detail,
+    });
+  }),
+
+  deletePayout: asyncHandler(async (req: Request, res: Response) => {
+    const id = req.params.id as string;
+    const result = await HrmPayrollService.deletePayout(id, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message:
+        result.mode === "archived"
+          ? "Payout archived; the completed payment and ledger were preserved for audit."
+          : "Payout deleted successfully.",
+      data: { result },
     });
   }),
 

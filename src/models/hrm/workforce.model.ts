@@ -23,7 +23,7 @@ export interface ScheduleRecord {
   work_date: string;
   scheduled_start: string;
   scheduled_end: string;
-  status: "scheduled" | "cancelled" | "swapped" | "completed";
+  status: "assigned" | "cancelled" | "swapped" | "completed";
   source_schedule_id: string | null;
   created_by: string | null;
   created_at: string;
@@ -110,6 +110,8 @@ export interface LeaveRequestRecord {
   start_date: string;
   end_date: string;
   total_days: string;
+  is_partial_day: boolean;
+  partial_hours: string | null;
   reason: string;
   attachment_url: string | null;
   status: "pending" | "approved" | "rejected" | "cancelled";
@@ -272,6 +274,11 @@ export const HrmWorkforceModel = {
     return rows[0] ?? null;
   },
 
+  async deleteShift(client: PoolClient, id: string): Promise<boolean> {
+    const res = await client.query("DELETE FROM shifts WHERE id = $1", [id]);
+    return (res.rowCount ?? 0) > 0;
+  },
+
   /* ----------------------------- Schedules ---------------------------- */
   async listSchedules(filters: {
     from?: string;
@@ -281,6 +288,21 @@ export const HrmWorkforceModel = {
     page: number;
     limit: number;
   }): Promise<{ schedules: ScheduleWithDetails[]; total: number }> {
+    const all = await this.listScheduleRows(filters);
+    const filtered = filters.status ? all.filter((row) => row.status === filters.status) : all;
+    const offset = (filters.page - 1) * filters.limit;
+    return {
+      schedules: filtered.slice(offset, offset + filters.limit),
+      total: filtered.length,
+    };
+  },
+
+  /** All explicit roster rows matching the filters (no pagination). */
+  async listScheduleRows(filters: {
+    from?: string;
+    to?: string;
+    employeeId?: string;
+  }): Promise<ScheduleWithDetails[]> {
     const conditions: string[] = [];
     const values: unknown[] = [];
     let idx = 1;
@@ -296,32 +318,20 @@ export const HrmWorkforceModel = {
       conditions.push(`s.employee_id = $${idx++}`);
       values.push(filters.employeeId);
     }
-    if (filters.status) {
-      conditions.push(`s.status = $${idx++}`);
-      values.push(filters.status);
-    }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-    const offset = (filters.page - 1) * filters.limit;
-    const [countRes, listRes] = await Promise.all([
-      query<{ count: string }>(
-        `SELECT COUNT(*)::text AS count FROM employee_schedules s ${where}`,
-        values,
-      ),
-      query<ScheduleWithDetails>(
-        `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
-                sh.name AS shift_name, sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-                sh.crosses_midnight, sh.break_minutes, sh.grace_late_minutes, sh.grace_early_minutes
-         FROM employee_schedules s
-         JOIN employees e ON e.id = s.employee_id
-         JOIN users u ON u.id = e.user_id
-         JOIN shifts sh ON sh.id = s.shift_id
-         ${where}
-         ORDER BY s.work_date DESC, u.full_name ASC
-         LIMIT $${idx++} OFFSET $${idx++}`,
-        [...values, filters.limit, offset],
-      ),
-    ]);
-    return { schedules: listRes.rows, total: Number(countRes.rows[0]?.count ?? 0) };
+    const { rows } = await query<ScheduleWithDetails>(
+      `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+              sh.name AS shift_name, sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
+              sh.crosses_midnight, sh.break_minutes, sh.grace_late_minutes, sh.grace_early_minutes
+       FROM employee_schedules s
+       JOIN employees e ON e.id = s.employee_id
+       JOIN users u ON u.id = e.user_id
+       JOIN shifts sh ON sh.id = s.shift_id
+       ${where}
+       ORDER BY s.work_date DESC, u.full_name ASC`,
+      values,
+    );
+    return rows;
   },
 
   async findScheduleById(id: string, client?: PoolClient): Promise<ScheduleWithDetails | null> {
@@ -356,8 +366,8 @@ export const HrmWorkforceModel = {
       `INSERT INTO employee_schedules
          (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status,
           source_schedule_id, created_by)
-       VALUES ($1,$2,$3,$4,$5,'scheduled',$6,$7)
-       ON CONFLICT (employee_id, work_date) WHERE status = 'scheduled' DO NOTHING
+       VALUES ($1,$2,$3,$4,$5,'assigned',$6,$7)
+       ON CONFLICT (employee_id, work_date) WHERE status = 'assigned' DO NOTHING
        RETURNING *`,
       [
         input.employeeId,
@@ -386,7 +396,7 @@ export const HrmWorkforceModel = {
       `UPDATE employee_schedules SET
          shift_id = $2, work_date = $3::date, scheduled_start = $4, scheduled_end = $5,
          updated_at = NOW()
-       WHERE id = $1 AND status = 'scheduled'
+       WHERE id = $1 AND status = 'assigned'
        RETURNING *`,
       [id, input.shiftId, input.workDate, input.scheduledStart, input.scheduledEnd],
     );
@@ -396,7 +406,7 @@ export const HrmWorkforceModel = {
   async cancelSchedule(client: PoolClient, id: string): Promise<ScheduleRecord | null> {
     const { rows } = await client.query<ScheduleRecord>(
       `UPDATE employee_schedules SET status = 'cancelled', updated_at = NOW()
-       WHERE id = $1 AND status = 'scheduled' RETURNING *`,
+       WHERE id = $1 AND status = 'assigned' RETURNING *`,
       [id],
     );
     return rows[0] ?? null;
@@ -418,7 +428,7 @@ export const HrmWorkforceModel = {
        JOIN users u ON u.id = e.user_id
        JOIN shifts sh ON sh.id = s.shift_id
        WHERE s.employee_id = $1 AND s.work_date >= $2::date AND s.work_date <= $3::date
-         AND s.status IN ('scheduled','completed')
+         AND s.status IN ('assigned','completed')
        ORDER BY s.work_date ASC`,
       [employeeId, from, to],
     );
@@ -467,7 +477,7 @@ export const HrmWorkforceModel = {
        FROM employee_schedules
        WHERE employee_id = $1
          AND work_date >= $2::date AND work_date <= $3::date
-         AND status IN ('scheduled','completed','swapped','cancelled')
+         AND status IN ('assigned','completed','swapped','cancelled')
        ORDER BY work_date ASC`,
       [employeeId, from, to],
     );
@@ -1053,20 +1063,25 @@ export const HrmWorkforceModel = {
       startDate: string;
       endDate: string;
       totalDays: number;
+      isPartialDay?: boolean;
+      partialHours?: number | null;
       reason: string;
       attachmentUrl?: string | null;
     },
   ): Promise<LeaveRequestRecord> {
     const { rows } = await client.query<LeaveRequestRecord>(
       `INSERT INTO leave_requests
-         (employee_id, leave_type_id, start_date, end_date, total_days, reason, attachment_url)
-       VALUES ($1,$2,$3::date,$4::date,$5,$6,$7) RETURNING *`,
+         (employee_id, leave_type_id, start_date, end_date, total_days,
+          is_partial_day, partial_hours, reason, attachment_url)
+       VALUES ($1,$2,$3::date,$4::date,$5,$6,$7,$8,$9) RETURNING *`,
       [
         input.employeeId,
         input.leaveTypeId,
         input.startDate,
         input.endDate,
         input.totalDays,
+        input.isPartialDay ?? false,
+        input.partialHours ?? null,
         input.reason,
         input.attachmentUrl ?? null,
       ],
@@ -1110,6 +1125,8 @@ export const HrmWorkforceModel = {
       start_date: string;
       end_date: string;
       total_days: string;
+      is_partial_day: boolean;
+      partial_hours: string | null;
     }>
   > {
     const { rows } = await runQuery<{
@@ -1120,10 +1137,12 @@ export const HrmWorkforceModel = {
       start_date: string;
       end_date: string;
       total_days: string;
+      is_partial_day: boolean;
+      partial_hours: string | null;
     }>(
       client,
       `SELECT lr.id, lr.leave_type_id, lt.name AS leave_type_name, lt.is_paid,
-              lr.start_date, lr.end_date, lr.total_days
+              lr.start_date, lr.end_date, lr.total_days, lr.is_partial_day, lr.partial_hours
        FROM leave_requests lr
        JOIN leave_types lt ON lt.id = lr.leave_type_id
        WHERE lr.employee_id = $1 AND lr.status = 'approved'
@@ -1405,7 +1424,7 @@ export const HrmWorkforceModel = {
     if (!requesterSchedule || !targetSchedule) {
       throw new Error("SCHEDULE_NOT_FOUND");
     }
-    if (requesterSchedule.status !== "scheduled" || targetSchedule.status !== "scheduled") {
+    if (requesterSchedule.status !== "assigned" || targetSchedule.status !== "assigned") {
       throw new Error("SCHEDULE_NOT_ACTIVE");
     }
 
@@ -1420,8 +1439,8 @@ export const HrmWorkforceModel = {
          (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status,
           source_schedule_id, created_by)
        VALUES
-         ($1, $2, $3, $4, $5, 'scheduled', $6, $10),
-         ($7, $8, $9, $11, $12, 'scheduled', $13, $10)
+         ($1, $2, $3, $4, $5, 'assigned', $6, $10),
+         ($7, $8, $9, $11, $12, 'assigned', $13, $10)
        RETURNING *`,
       [
         requesterSchedule.employee_id,

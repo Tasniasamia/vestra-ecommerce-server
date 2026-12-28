@@ -18,6 +18,7 @@ import {
   cancelShiftExchangeBodySchema,
   createAdminLeaveRequestBodySchema,
   createAttendanceBodySchema,
+  createDepartmentBodySchema,
   createEmployeeBodySchema,
   createHolidayBodySchema,
   createLeaveTypeBodySchema,
@@ -34,6 +35,7 @@ import {
   idParamSchema,
   leaveBalanceQuerySchema,
   listAttendanceQuerySchema,
+  listDepartmentsQuerySchema,
   listEmployeesQuerySchema,
   listHolidaysQuerySchema,
   listSpecialWorkingDaysQuerySchema,
@@ -53,6 +55,7 @@ import {
   shiftExchangeTokenRespondBodySchema,
   tokenParamSchema,
   updateAttendanceBodySchema,
+  updateDepartmentBodySchema,
   updateEmployeeBodySchema,
   updateHolidayBodySchema,
   updateLeaveTypeBodySchema,
@@ -127,6 +130,11 @@ router.get(
   requirePermission("hrm_employees", "view"),
   HrmController.employeeDirectory,
 );
+router.get(
+  "/employees/next-code",
+  requirePermission("hrm_employees", "create"),
+  HrmController.nextEmployeeCode,
+);
 router.post(
   "/employees",
   requirePermission("hrm_employees", "create"),
@@ -176,6 +184,32 @@ router.put(
   HrmController.replaceEmployeePermissions,
 );
 
+/* Departments */
+router.get(
+  "/departments",
+  requirePermission("hrm_employees", "view"),
+  validateRequest({ query: listDepartmentsQuerySchema }),
+  HrmController.listDepartments,
+);
+router.post(
+  "/departments",
+  requirePermission("hrm_employees", "create"),
+  validateRequest({ body: createDepartmentBodySchema }),
+  HrmController.createDepartment,
+);
+router.patch(
+  "/departments/:id",
+  requirePermission("hrm_employees", "update"),
+  validateRequest({ params: idParamSchema, body: updateDepartmentBodySchema }),
+  HrmController.updateDepartment,
+);
+router.delete(
+  "/departments/:id",
+  requirePermission("hrm_employees", "delete"),
+  validateRequest({ params: idParamSchema }),
+  HrmController.deleteDepartment,
+);
+
 /* Shifts, schedules & attendance */
 router.get(
   "/shifts",
@@ -193,6 +227,12 @@ router.patch(
   requirePermission("hrm_schedules", "update"),
   validateRequest({ params: idParamSchema, body: updateShiftBodySchema }),
   HrmController.updateShift,
+);
+router.delete(
+  "/shifts/:id",
+  requirePermission("hrm_schedules", "delete"),
+  validateRequest({ params: idParamSchema }),
+  HrmController.deleteShift,
 );
 
 router.get(
@@ -444,6 +484,13 @@ router.post(
   validateRequest({ params: idParamSchema }),
   HrmController.cancelPayrollRun,
 );
+router.delete(
+  "/payroll/runs/:id",
+  // Admin-only: employees must never delete payroll runs, even with module permissions.
+  requireRole("admin"),
+  validateRequest({ params: idParamSchema }),
+  HrmController.deletePayrollRun,
+);
 router.post(
   "/payroll/runs/:id/adjustments",
   requirePermission("hrm_payroll", "update"),
@@ -493,6 +540,13 @@ router.post(
   validateRequest({ params: idParamSchema, body: cancelPayoutBodySchema }),
   HrmController.cancelPayout,
 );
+router.delete(
+  "/payouts/:id",
+  // Admin-only: employees must never delete payouts, even with module permissions.
+  requireRole("admin"),
+  validateRequest({ params: idParamSchema }),
+  HrmController.deletePayout,
+);
 
 /* Personal notifications (any staff account) */
 router.get(
@@ -521,7 +575,6 @@ me.use(requireAuth, requireEmployeeSelf);
 me.get("/dashboard", HrmSelfController.dashboard);
 me.get("/profile", HrmSelfController.profile);
 me.get("/schedules", HrmSelfController.listSchedules);
-me.post("/schedules/ensure", HrmSelfController.ensureMySchedules);
 me.get("/attendance", HrmSelfController.listAttendance);
 me.post(
   "/attendance/clock-in",

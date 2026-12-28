@@ -1,17 +1,33 @@
 import { Router } from "express";
 import { VirtualTryOnController } from "../controllers/virtual-tryon.controller";
-import { requireAuth, requireRole } from "../middlewares/auth.middleware";
+import { requireAuth, requirePermission } from "../middlewares/auth.middleware";
 
 const router = Router();
 
-router.use(requireAuth, requireRole("admin"));
+router.use(requireAuth, requirePermission("products", "view"));
 
-router.post("/generate", VirtualTryOnController.generate);
+router.post("/generate", requirePermission("products", "create"), VirtualTryOnController.generate);
 router.get("/generations", VirtualTryOnController.listGenerations);
 router.get("/generations/:id", VirtualTryOnController.getGeneration);
-router.post("/generations/:id/inspect", VirtualTryOnController.inspectGenerated);
-router.post("/generations/:id/approve", VirtualTryOnController.approve);
-router.post("/generations/:id/reject", VirtualTryOnController.reject);
-router.post("/generations/:id/retry", VirtualTryOnController.retry);
+router.post(
+  "/generations/:id/inspect",
+  requirePermission("products", "update"),
+  VirtualTryOnController.inspectGenerated,
+);
+router.post(
+  "/generations/:id/approve",
+  requirePermission("products", "update"),
+  VirtualTryOnController.approve,
+);
+router.post(
+  "/generations/:id/reject",
+  requirePermission("products", "update"),
+  VirtualTryOnController.reject,
+);
+router.post(
+  "/generations/:id/retry",
+  requirePermission("products", "update"),
+  VirtualTryOnController.retry,
+);
 
 export default router;

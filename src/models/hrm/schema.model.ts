@@ -34,6 +34,7 @@ export const HrmSchema = {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_id UUID REFERENCES employees(id) ON DELETE SET NULL;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS employment_type VARCHAR(30) NOT NULL DEFAULT 'full_time';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS work_location VARCHAR(160);
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS present_address TEXT;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS termination_date DATE;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS updated_by UUID REFERENCES users(id) ON DELETE SET NULL;
       -- Per-employee work configuration: assigned shift, weekly working days and
@@ -89,6 +90,25 @@ export const HrmSchema = {
       CREATE INDEX IF NOT EXISTS idx_employees_status ON employees(status);
       CREATE INDEX IF NOT EXISTS idx_employees_department ON employees(department);
       CREATE INDEX IF NOT EXISTS idx_employees_manager ON employees(manager_id);
+
+      -- ------------------------------------------------------------------
+      -- Department directory (CRUD managed; employee.department stores name)
+      -- ------------------------------------------------------------------
+      CREATE TABLE IF NOT EXISTS departments (
+        id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name         VARCHAR(120) NOT NULL UNIQUE,
+        description  TEXT,
+        is_active    BOOLEAN NOT NULL DEFAULT TRUE,
+        created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_departments_active ON departments(is_active);
+      INSERT INTO departments (name)
+      SELECT DISTINCT TRIM(department)
+      FROM employees
+      WHERE department IS NOT NULL AND TRIM(department) <> ''
+      ON CONFLICT (name) DO NOTHING;
 
       -- ------------------------------------------------------------------
       -- Extend employee_permissions with granular HRM module keys
@@ -169,16 +189,43 @@ export const HrmSchema = {
         work_date        DATE NOT NULL,
         scheduled_start  TIMESTAMPTZ NOT NULL,
         scheduled_end    TIMESTAMPTZ NOT NULL,
-        status           VARCHAR(20) NOT NULL DEFAULT 'scheduled'
-                         CHECK (status IN ('scheduled','completed','cancelled','swapped')),
+        status           VARCHAR(20) NOT NULL DEFAULT 'assigned'
+                         CHECK (status IN ('assigned','completed','cancelled','swapped')),
         source_schedule_id UUID REFERENCES employee_schedules(id) ON DELETE SET NULL,
         created_by       UUID REFERENCES users(id) ON DELETE SET NULL,
         created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         CHECK (scheduled_end > scheduled_start)
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_employee_schedules_active_date
-        ON employee_schedules(employee_id, work_date) WHERE status = 'scheduled';
+      DO $$
+      DECLARE
+        c record;
+      BEGIN
+        -- Migrate legacy 'scheduled' rows/constraints to the internal 'assigned'
+        -- status. The UI never exposes a "Scheduled" status filter.
+        FOR c IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'employee_schedules'::regclass AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%scheduled%'
+            AND pg_get_constraintdef(oid) LIKE '%status%'
+        LOOP
+          EXECUTE format('ALTER TABLE employee_schedules DROP CONSTRAINT %I', c.conname);
+        END LOOP;
+        DROP INDEX IF EXISTS uq_employee_schedules_active_date;
+        ALTER TABLE employee_schedules ALTER COLUMN status SET DEFAULT 'assigned';
+        UPDATE employee_schedules SET status = 'assigned' WHERE status = 'scheduled';
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'employee_schedules_status_check'
+            AND conrelid = 'employee_schedules'::regclass
+        ) THEN
+          ALTER TABLE employee_schedules
+            ADD CONSTRAINT employee_schedules_status_check
+            CHECK (status IN ('assigned','completed','cancelled','swapped'));
+        END IF;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_employee_schedules_active_date
+          ON employee_schedules(employee_id, work_date) WHERE status = 'assigned';
+      END $$;
       CREATE INDEX IF NOT EXISTS idx_schedules_date ON employee_schedules(work_date);
       CREATE INDEX IF NOT EXISTS idx_schedules_employee_date ON employee_schedules(employee_id, work_date DESC);
       CREATE INDEX IF NOT EXISTS idx_schedules_shift ON employee_schedules(shift_id);
@@ -268,6 +315,8 @@ export const HrmSchema = {
         start_date      DATE NOT NULL,
         end_date        DATE NOT NULL,
         total_days      NUMERIC(6,2) NOT NULL CHECK (total_days > 0),
+        is_partial_day  BOOLEAN NOT NULL DEFAULT FALSE,
+        partial_hours   NUMERIC(5,2),
         reason          TEXT NOT NULL,
         attachment_url  TEXT,
         status          VARCHAR(16) NOT NULL DEFAULT 'pending'
@@ -279,6 +328,23 @@ export const HrmSchema = {
         updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         CHECK (end_date >= start_date)
       );
+      ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS is_partial_day BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS partial_hours NUMERIC(5,2);
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'leave_requests_partial_hours_check'
+            AND conrelid = 'leave_requests'::regclass
+        ) THEN
+          ALTER TABLE leave_requests
+            ADD CONSTRAINT leave_requests_partial_hours_check
+            CHECK (
+              (is_partial_day = FALSE AND partial_hours IS NULL)
+              OR (is_partial_day = TRUE AND partial_hours IS NOT NULL AND partial_hours > 0 AND partial_hours <= 24)
+            ) NOT VALID;
+        END IF;
+      END $$;
       CREATE INDEX IF NOT EXISTS idx_leave_requests_employee
         ON leave_requests(employee_id, start_date DESC);
       CREATE INDEX IF NOT EXISTS idx_leave_requests_status ON leave_requests(status);
@@ -483,13 +549,19 @@ export const HrmSchema = {
         approved_by        UUID REFERENCES users(id) ON DELETE SET NULL,
         approved_at        TIMESTAMPTZ,
         paid_at            TIMESTAMPTZ,
+        archived_at        TIMESTAMPTZ,
+        archived_by        UUID REFERENCES users(id) ON DELETE SET NULL,
         created_by         UUID REFERENCES users(id) ON DELETE SET NULL,
         created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         CHECK (period_end >= period_start)
       );
+      ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+      ALTER TABLE payroll_runs ADD COLUMN IF NOT EXISTS archived_by UUID REFERENCES users(id) ON DELETE SET NULL;
+      DROP INDEX IF EXISTS uq_payroll_runs_period;
       CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_runs_period
-        ON payroll_runs(period_year, period_month) WHERE status <> 'cancelled';
+        ON payroll_runs(period_year, period_month)
+        WHERE status <> 'cancelled' AND archived_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_payroll_runs_status ON payroll_runs(status);
 
       CREATE TABLE IF NOT EXISTS payroll_items (
@@ -586,6 +658,8 @@ export const HrmSchema = {
         created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS archived_by UUID REFERENCES users(id) ON DELETE SET NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_payouts_reference
         ON payroll_payouts(provider_reference) WHERE provider_reference IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_payouts_active_item

@@ -1,17 +1,17 @@
 import { Router } from "express";
 import { ProductController } from "../controllers/product.controller";
 import { ProductInteractionController } from "../controllers/product-interaction.controller";
-import { optionalAuth, requireAuth, requireRole } from "../middlewares/auth.middleware";
+import { optionalAuth, requireAuth, requirePermission } from "../middlewares/auth.middleware";
 import { uploadSingleFile } from "../middlewares/upload.middleware";
 
 const router = Router();
 
 router.get("/", optionalAuth, ProductController.listPublic);
-router.get("/admin", requireAuth, requireRole("admin"), ProductController.listAdmin);
+router.get("/admin", requireAuth, requirePermission("products", "view"), ProductController.listAdmin);
 router.post(
   "/validate-hoodie-thumbnail",
   requireAuth,
-  requireRole("admin"),
+  requirePermission("products", "update"),
   uploadSingleFile,
   ProductController.validateHoodieThumbnail,
 );
@@ -25,9 +25,19 @@ router.get("/:id/comments", ProductInteractionController.listComments);
 router.post("/:id/comments", requireAuth, ProductInteractionController.createComment);
 
 router.get("/:id", optionalAuth, ProductController.getByIdOrSlug);
-router.post("/", requireAuth, requireRole("admin"), ProductController.create);
-router.put("/:id", requireAuth, requireRole("admin"), ProductController.update);
-router.patch("/:id/status", requireAuth, requireRole("admin"), ProductController.toggleStatus);
-router.delete("/:id", requireAuth, requireRole("admin"), ProductController.delete);
+router.post("/", requireAuth, requirePermission("products", "create"), ProductController.create);
+router.put("/:id", requireAuth, requirePermission("products", "update"), ProductController.update);
+router.patch(
+  "/:id/status",
+  requireAuth,
+  requirePermission("products", "update"),
+  ProductController.toggleStatus,
+);
+router.delete(
+  "/:id",
+  requireAuth,
+  requirePermission("products", "delete"),
+  ProductController.delete,
+);
 
 export default router;

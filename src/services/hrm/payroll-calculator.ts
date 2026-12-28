@@ -64,10 +64,15 @@ export interface PayrollWorkScheduleSnapshot {
 }
 
 export interface PayrollLeaveSnapshot {
+  id?: string;
   startDate: string;
   endDate: string;
   isPaid: boolean;
   leaveTypeName: string;
+  /** True for a single-date approved partial-day leave. */
+  isPartialDay?: boolean;
+  /** Approved partial-day hours (only for partial-day requests). */
+  partialHours?: number | null;
 }
 
 export interface PayrollHolidaySnapshot {
@@ -174,12 +179,59 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
   const scheduledDateSet = new Set((input.scheduledDates ?? []).map(asDateKey));
   const hasEmployeeSchedule = Boolean(workingDaysPattern) || scheduledDateSet.size > 0;
   const swappedAwayDateSet = new Set((input.swappedAwayDates ?? []).map(asDateKey));
-  const leaveSpans = input.leaves.map((leave) => ({
-    startDate: asDateKey(leave.startDate),
-    endDate: asDateKey(leave.endDate),
-    isPaid: leave.isPaid,
-    leaveTypeName: leave.leaveTypeName,
-  }));
+  // Full-day approved leave spans (deduplicated per leave record so the same
+  // approval can never be deducted twice).
+  const seenLeaveKeys = new Set<string>();
+  const leaveSpans: Array<{
+    id: string;
+    startDate: string;
+    endDate: string;
+    isPaid: boolean;
+    leaveTypeName: string;
+  }> = [];
+  const partialLeavesByDate = new Map<
+    string,
+    { id: string; date: string; isPaid: boolean; leaveTypeName: string; partialHours: number }
+  >();
+  const partialLeaves: Array<{
+    id: string;
+    date: string;
+    isPaid: boolean;
+    leaveTypeName: string;
+    partialHours: number;
+  }> = [];
+
+  for (const leave of input.leaves) {
+    const startDate = asDateKey(leave.startDate);
+    const endDate = asDateKey(leave.endDate);
+    const key = leave.id ? String(leave.id) : `${startDate}:${endDate}:${leave.leaveTypeName}`;
+    if (seenLeaveKeys.has(key)) continue;
+    seenLeaveKeys.add(key);
+    if (leave.isPartialDay) {
+      // Partial-day leave must be approved and single-date. Only unpaid
+      // approved partial duration is deductible; paid partial leave is never
+      // deducted.
+      const partialHours = Math.max(0, Number(leave.partialHours ?? 0) || 0);
+      if (!(partialHours > 0)) continue;
+      const entry = {
+        id: key,
+        date: startDate,
+        isPaid: leave.isPaid,
+        leaveTypeName: leave.leaveTypeName,
+        partialHours,
+      };
+      if (!partialLeavesByDate.has(startDate)) partialLeavesByDate.set(startDate, entry);
+      if (!leave.isPaid) partialLeaves.push(entry);
+      continue;
+    }
+    leaveSpans.push({
+      id: key,
+      startDate,
+      endDate,
+      isPaid: leave.isPaid,
+      leaveTypeName: leave.leaveTypeName,
+    });
+  }
   const findLeave = (date: string) => leaveSpans.find((leave) => isWithin(date, leave.startDate, leave.endDate));
 
   const basicSalary = round2(Math.max(0, employee.basicSalary || 0));
@@ -287,6 +339,7 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
 
     scheduledDays += 1;
     const leave = findLeave(date);
+    const partialLeave = partialLeavesByDate.get(date) ?? null;
 
     if (attendance) {
       const lateSeconds =
@@ -303,6 +356,14 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
           if (leave.isPaid) paidLeaveDays += 1;
           else unpaidLeaveDays += 1;
           dayDecisions.push({ date, kind: "leave_overrides_absent", leaveType: leave.leaveTypeName });
+        } else if (partialLeave) {
+          dayDecisions.push({
+            date,
+            kind: "partial_leave_day",
+            leaveType: partialLeave.leaveTypeName,
+            partialHours: partialLeave.partialHours,
+            isPaid: partialLeave.isPaid,
+          });
         } else {
           absentDays += 1;
           dayDecisions.push({ date, kind: "absent", source: "attendance_record" });
@@ -347,6 +408,17 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
       continue;
     }
 
+    if (partialLeave) {
+      dayDecisions.push({
+        date,
+        kind: "partial_leave_day",
+        leaveType: partialLeave.leaveTypeName,
+        partialHours: partialLeave.partialHours,
+        isPaid: partialLeave.isPaid,
+      });
+      continue;
+    }
+
     absentDays += 1;
     dayDecisions.push({ date, kind: "absent", source: "no_attendance" });
   }
@@ -369,8 +441,39 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
       : round2((chargeableLateSeconds / 60) * perMinuteRate);
   const earlyLeaveDeduction = round2(earlyLeaveCount * policy.earlyLeavePenaltyAmount);
   const absenceDeduction = round2(absentDays * dailyRate * policy.absencePenaltyMultiplier);
-  const unpaidLeaveDeduction = round2(
+  // Approved unpaid partial-day leave: deduct only the approved unpaid
+  // duration proportionally to the employee's standard workday, once per
+  // approved leave record. Never applies to paid/pending/rejected/cancelled.
+  const partialUnpaidLeaveDetails: Array<Record<string, unknown>> = [];
+  let partialUnpaidLeaveHours = 0;
+  let partialUnpaidLeaveDeduction = 0;
+  for (const partial of partialLeaves) {
+    if (partial.isPaid) continue;
+    if (!isWithin(partial.date, periodStart, periodEnd)) continue;
+    if (!isWithin(partial.date, employmentStart, employmentEnd)) continue;
+    const hours = Math.min(partial.partialHours, 24);
+    const scheduledMinutes = standardWorkdayMinutes > 0 ? standardWorkdayMinutes : 0;
+    const durationMinutes = Math.min(hours * 60, scheduledMinutes);
+    const ratio = scheduledMinutes > 0 ? durationMinutes / scheduledMinutes : 0;
+    const amount = round2(dailyRate * ratio * policy.unpaidLeavePenaltyMultiplier);
+    partialUnpaidLeaveHours = round2(partialUnpaidLeaveHours + hours);
+    partialUnpaidLeaveDeduction = round2(partialUnpaidLeaveDeduction + amount);
+    partialUnpaidLeaveDetails.push({
+      leaveId: partial.id,
+      date: partial.date,
+      leaveType: partial.leaveTypeName,
+      partialHours: hours,
+      scheduledWorkdayMinutes: scheduledMinutes,
+      dailyRate: round2(dailyRate),
+      penaltyMultiplier: policy.unpaidLeavePenaltyMultiplier,
+      amount,
+    });
+  }
+  const fullDayUnpaidLeaveDeduction = round2(
     unpaidLeaveDays * dailyRate * policy.unpaidLeavePenaltyMultiplier,
+  );
+  const unpaidLeaveDeduction = round2(
+    fullDayUnpaidLeaveDeduction + partialUnpaidLeaveDeduction,
   );
   const halfDayDeduction = round2(halfDays * dailyRate * 0.5);
   const unpaidHolidayDeduction = round2(unpaidHolidayDays * dailyRate);
@@ -457,6 +560,9 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
           policy.lateDeductionMethod === "per_minute"
             ? "monthlyGross / totalScheduledWorkingMinutesInMonth × chargeableLateMinutes (exact late seconds beyond grace, excluding free occurrences)"
             : "chargeableLateOccurrences × latePenaltyAmount",
+        source:
+          "Actual attendance records (clock-in vs the employee's assigned working schedule start) — one calculation per attendance record date",
+        attendanceRecordsUsed: attendanceByDate.size,
         monthlyGross: grossSalary,
         totalScheduledWorkingMinutes,
         scheduledDailyMinutes: standardWorkdayMinutes,
@@ -470,6 +576,17 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
         lateFreeOccurrences: policy.lateFreeOccurrences,
         latePenaltyAmount: policy.latePenaltyAmount,
         amount: lateDeduction,
+      },
+      unpaidLeaveDeduction: {
+        source: "Approved unpaid leave requests only (pending, rejected, cancelled and paid leave never deduct)",
+        fullDayUnpaidLeaveDays: unpaidLeaveDays,
+        fullDayAmount: fullDayUnpaidLeaveDeduction,
+        partialDayEntries: partialUnpaidLeaveDetails,
+        partialDayHours: partialUnpaidLeaveHours,
+        partialDayAmount: partialUnpaidLeaveDeduction,
+        penaltyMultiplier: policy.unpaidLeavePenaltyMultiplier,
+        amount: unpaidLeaveDeduction,
+        separateFromLateDeduction: true,
       },
       workSchedule: {
         employmentType: workSchedule?.employmentType ?? null,
@@ -527,6 +644,7 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
             ? "employee_work_schedule"
             : "employee_schedule"
           : "policy_calendar",
+        partialUnpaidLeaveHours,
       },
       adjustments: input.adjustments.map((adj) => ({
         kind: adj.kind,

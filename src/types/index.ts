@@ -44,6 +44,7 @@ export interface HrmEmployeeRecord {
   schedule_break_minutes: number | null;
   schedule_crosses_midnight: boolean | null;
   work_location: string | null;
+  present_address: string | null;
   termination_date: string | null;
   created_by: string | null;
   updated_by: string | null;

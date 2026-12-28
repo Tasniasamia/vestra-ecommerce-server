@@ -1,5 +1,5 @@
 import type { Request, Response } from "express";
-import { withTransaction } from "../config/db";
+import { query } from "../config/db";
 import { HrmWorkforceModel } from "../models/hrm/workforce.model";
 import { HrmEmployeeModel } from "../models/hrm/employee.model";
 import { HrmEmployeeService } from "../services/hrm/employee.service";
@@ -11,7 +11,7 @@ import { HrmInsightsService } from "../services/hrm/insights.service";
 import { AppError } from "../utils/AppError";
 import { asyncHandler } from "../utils/asyncHandler";
 import { addDays, todayDhaka } from "../utils/hrm-date";
-import { materializeWeeklySchedules, resolveScheduleCalendar } from "../services/hrm/schedule-resolver";
+import { resolveScheduleCalendar } from "../services/hrm/schedule-resolver";
 import { getActor, getEmployee, paginationMeta } from "./hrm.helpers";
 import {
   listSelfSchedulesQuerySchema,
@@ -43,7 +43,7 @@ export const HrmSelfController = {
     const to = query.to ?? addDays(today, 31);
     if (to < from) throw new AppError("to date must be on or after from date.", 400);
     const calendar = await resolveScheduleCalendar(employee, from, to);
-    const explicitRows = await HrmWorkforceModel.listEmployeeSchedulesInRange(
+    const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
       employee.id,
       from,
       to,
@@ -82,7 +82,6 @@ export const HrmSelfController = {
             scheduled_end: day.resolved.scheduledEnd,
             status: day.resolved.status,
             break_minutes: day.resolved.breakMinutes,
-            notes: null,
             source_schedule_id: null,
             created_by: null,
             is_derived: true,
@@ -91,7 +90,9 @@ export const HrmSelfController = {
         }
       } else if (day.explicitCancelled || day.explicitSwapped) {
         const explicit = explicitRows.find(
-          (row) => String(row.work_date).slice(0, 10) === day.date,
+          (row) =>
+            String(row.work_date).slice(0, 10) === day.date &&
+            row.status === (day.explicitStatus ?? row.status),
         );
         if (explicit) {
           schedules.push({ ...explicit, is_derived: false, source: "explicit" });
@@ -248,19 +249,6 @@ export const HrmSelfController = {
     return res.status(200).json({ success: true, data: { employees } });
   }),
 
-  /** Ensure the current employee's upcoming weekly pattern is materialised. */
-  ensureMySchedules: asyncHandler(async (req: Request, res: Response) => {
-    const employee = getEmployee(req);
-    const today = todayDhaka();
-    let created = 0;
-    if (employee.working_days && employee.working_days.length > 0) {
-      created = await withTransaction(async (client) =>
-        materializeWeeklySchedules(client, employee, today, addDays(today, 30), null),
-      );
-    }
-    return res.status(200).json({ success: true, data: { created } });
-  }),
-
   colleagueSchedules: asyncHandler(async (req: Request, res: Response) => {
     const employee = getEmployee(req);
     const targetId = req.params.id as string;
@@ -273,28 +261,52 @@ export const HrmSelfController = {
     }
     const from = todayDhaka();
     const to = addDays(from, 30);
-    // Ensure the colleague's weekly pattern is materialised as concrete
-    // roster rows so its shifts can be selected for an exchange.
-    if (target.working_days && target.working_days.length > 0) {
-      await withTransaction(async (client) => {
-        await materializeWeeklySchedules(client, target, from, to, null);
+    const nameRes = await query<{ full_name: string }>(
+      "SELECT full_name FROM users WHERE id = $1 LIMIT 1",
+      [target.user_id],
+    );
+    const employeeName = nameRes.rows[0]?.full_name ?? "";
+    const calendar = await resolveScheduleCalendar(target, from, to);
+    const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
+      targetId,
+      from,
+      to,
+    );
+    const explicitById = new Map(explicitRows.map((row) => [row.id, row]));
+    // Derived weekly-pattern shifts stay virtual; a concrete row is only
+    // written when an exchange request is actually submitted.
+    const schedules = calendar.days
+      .filter((day) => Boolean(day.resolved))
+      .map((day) => {
+        const resolved = day.resolved!;
+        const explicit = resolved.scheduleId ? explicitById.get(resolved.scheduleId) : undefined;
+        if (explicit) {
+          return {
+            id: explicit.id,
+            employee_id: explicit.employee_id,
+            employee_name: explicit.employee_name,
+            work_date: explicit.work_date,
+            shift_id: explicit.shift_id,
+            shift_name: explicit.shift_name,
+            scheduled_start: resolved.scheduledStart,
+            scheduled_end: resolved.scheduledEnd,
+            status: explicit.status,
+            is_derived: false,
+          };
+        }
+        return {
+          id: `derived-${day.date}`,
+          employee_id: target.id,
+          employee_name: employeeName,
+          work_date: day.date,
+          shift_id: resolved.shiftId,
+          shift_name: resolved.shiftName,
+          scheduled_start: resolved.scheduledStart,
+          scheduled_end: resolved.scheduledEnd,
+          status: resolved.status,
+          is_derived: true,
+        };
       });
-    }
-    const schedules = (
-      await HrmWorkforceModel.listEmployeeSchedulesInRange(targetId, from, to)
-    )
-      .filter((s) => s.status === "scheduled")
-      .map((s) => ({
-        id: s.id,
-        employee_id: s.employee_id,
-        employee_name: s.employee_name,
-        work_date: s.work_date,
-        shift_id: s.shift_id,
-        shift_name: s.shift_name,
-        scheduled_start: s.scheduled_start,
-        scheduled_end: s.scheduled_end,
-        status: s.status,
-      }));
     return res.status(200).json({
       success: true,
       data: { employee: { id: target.id }, from, to, schedules },

@@ -73,7 +73,7 @@ export interface ResolvedSchedule {
   breakMinutes: number;
   graceLateMinutes: number;
   graceEarlyMinutes: number;
-  status: "scheduled" | "completed" | "cancelled" | "swapped";
+  status: "assigned" | "completed" | "cancelled" | "swapped";
   source: "explicit" | "weekly_pattern";
   crossesMidnight: boolean;
 }
@@ -81,7 +81,7 @@ export interface ResolvedSchedule {
 export interface ResolvedCalendarDay {
   date: string;
   resolved: ResolvedSchedule | null;
-  explicitStatus: "scheduled" | "completed" | "cancelled" | "swapped" | null;
+  explicitStatus: "assigned" | "completed" | "cancelled" | "swapped" | null;
   explicitActive: boolean;
   explicitCancelled: boolean;
   explicitSwapped: boolean;
@@ -314,7 +314,7 @@ function buildVirtualSchedule(
     breakMinutes: shift.breakMinutes,
     graceLateMinutes: shift.graceLateMinutes,
     graceEarlyMinutes: shift.graceEarlyMinutes,
-    status: "scheduled",
+    status: "assigned",
     source: "weekly_pattern",
     crossesMidnight: shift.crossesMidnight,
   };
@@ -337,7 +337,7 @@ export async function resolveScheduleForDate(
     client,
   );
   if (explicitRows.length > 0) {
-    const active = explicitRows.find((r) => r.status === "scheduled" || r.status === "completed");
+    const active = explicitRows.find((r) => r.status === "assigned" || r.status === "completed");
     return active ? mapExplicitSchedule(active, config) : null;
   }
   if (!config.workingDays) return null;
@@ -412,7 +412,7 @@ export async function resolveScheduleCalendar(
     let explicitSwapped = false;
 
     if (rows.length > 0) {
-      const active = rows.find((r) => r.status === "scheduled" || r.status === "completed");
+      const active = rows.find((r) => r.status === "assigned" || r.status === "completed");
       if (active) {
         resolved = mapExplicitSchedule(active, config);
         explicitStatus = active.status;
@@ -484,51 +484,48 @@ export async function listEmployeeWorkingDates(
 }
 
 /**
- * Materialise explicit `employee_schedules` rows for upcoming dates covered by
- * the employee's weekly pattern so roster views, shift exchanges and admin
- * schedule management all see the same concrete schedule rows.
+ * Materialise a concrete `employee_schedules` row for one date when a real
+ * event (clock-in or shift exchange) needs a stable schedule reference.
+ * Weekly-pattern schedules stay virtual until such an event occurs.
  */
-export async function materializeWeeklySchedules(
+export async function materializeResolvedScheduleForDate(
   client: PoolClient,
   employee: HrmEmployeeRecord,
-  from: string,
-  to: string,
+  workDate: string,
   createdBy: string | null = null,
-): Promise<number> {
-  const config = await loadEmployeeWorkConfig(employee, client);
-  if (!config.workingDays) return 0;
-  const shift = config.shift;
-  if (!shift.shiftId || !shift.startTime || !shift.endTime) return 0;
-
-  const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
+): Promise<ScheduleWithDetails | null> {
+  const existing = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
     employee.id,
-    from,
-    to,
+    workDate,
+    workDate,
     client,
   );
-  const holidays = await HrmWorkforceModel.listHolidaysInRange(from, to, client);
-  const specialDays = await HrmWorkforceModel.listSpecialWorkingDaysInRange(from, to, client);
-  const existingDates = new Set(explicitRows.map((r) => String(r.work_date).slice(0, 10)));
-  const holidayDates = new Set(holidays.map((h) => String(h.holiday_date).slice(0, 10)));
-  const specialDates = new Set(specialDays.map((d) => String(d.work_date).slice(0, 10)));
+  const active = existing.find((r) => r.status === "assigned" || r.status === "completed");
+  if (active) return active;
 
-  let created = 0;
-  for (const date of eachDate(from, to)) {
-    if (existingDates.has(date) || holidayDates.has(date)) continue;
-    const weekday = weekdayOfDate(date);
-    const isWorking = config.workingDays.includes(weekday) || specialDates.has(date);
-    if (!isWorking) continue;
-    const scheduledStart = dhakaLocalToIso(date, shift.startTime, false);
-    const scheduledEnd = dhakaLocalToIso(date, shift.endTime, shift.crossesMidnight);
-    const inserted = await HrmWorkforceModel.insertSchedule(client, {
-      employeeId: employee.id,
-      shiftId: shift.shiftId,
-      workDate: date,
-      scheduledStart,
-      scheduledEnd,
-      createdBy,
-    });
-    if (inserted) created += 1;
+  const resolved = await resolveScheduleForDate(employee, workDate, client);
+  if (!resolved) return null;
+  if (resolved.scheduleId) {
+    return (await HrmWorkforceModel.findScheduleById(resolved.scheduleId, client)) ?? null;
   }
-  return created;
+  if (!resolved.shiftId) return null;
+
+  const inserted = await HrmWorkforceModel.insertSchedule(client, {
+    employeeId: employee.id,
+    shiftId: resolved.shiftId,
+    workDate,
+    scheduledStart: resolved.scheduledStart,
+    scheduledEnd: resolved.scheduledEnd,
+    createdBy,
+  });
+  if (inserted) {
+    return HrmWorkforceModel.findScheduleById(inserted.id, client);
+  }
+  const raced = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
+    employee.id,
+    workDate,
+    workDate,
+    client,
+  );
+  return raced.find((r) => r.status === "assigned" || r.status === "completed") ?? null;
 }

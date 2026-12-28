@@ -42,6 +42,8 @@ export interface PayrollRunRecord {
   approved_by: string | null;
   approved_at: string | null;
   paid_at: string | null;
+  archived_at: string | null;
+  archived_by: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
@@ -148,6 +150,8 @@ export interface PayrollPayoutRecord {
   requested_by: string | null;
   approved_by: string | null;
   paid_at: string | null;
+  archived_at: string | null;
+  archived_by: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -299,7 +303,7 @@ export const HrmPayrollModel = {
     page: number;
     limit: number;
   }): Promise<{ runs: PayrollRunRecord[]; total: number }> {
-    const conditions: string[] = [];
+    const conditions: string[] = [`r.archived_at IS NULL`];
     const values: unknown[] = [];
     let idx = 1;
     if (filters.year) {
@@ -423,10 +427,23 @@ export const HrmPayrollModel = {
     return rows[0] ?? null;
   },
 
+  async archiveRun(
+    client: PoolClient,
+    id: string,
+    archivedBy: string,
+  ): Promise<PayrollRunRecord | null> {
+    const { rows } = await client.query<PayrollRunRecord>(
+      `UPDATE payroll_runs SET archived_at = NOW(), archived_by = $2, updated_at = NOW()
+       WHERE id = $1 AND archived_at IS NULL RETURNING *`,
+      [id, archivedBy],
+    );
+    return rows[0] ?? null;
+  },
+
   async tryMarkRunPaid(client: PoolClient, runId: string): Promise<boolean> {
     const { rows } = await client.query<PayrollRunRecord>(
       `UPDATE payroll_runs r SET status = 'paid', paid_at = COALESCE(paid_at, NOW()), updated_at = NOW()
-       WHERE r.id = $1 AND r.status = 'approved'
+       WHERE r.id = $1 AND r.status = 'approved' AND r.archived_at IS NULL
          AND NOT EXISTS (
            SELECT 1 FROM payroll_items pi
            WHERE pi.payroll_run_id = r.id
@@ -450,7 +467,7 @@ export const HrmPayrollModel = {
        FROM payroll_items pi
        LEFT JOIN LATERAL (
          SELECT * FROM payroll_payouts p
-         WHERE p.payroll_item_id = pi.id
+         WHERE p.payroll_item_id = pi.id AND p.archived_at IS NULL
          ORDER BY (p.status IN ('pending','paid')) DESC, p.created_at DESC
          LIMIT 1
        ) pp ON TRUE
@@ -558,11 +575,12 @@ export const HrmPayrollModel = {
        JOIN payroll_runs r ON r.id = pi.payroll_run_id
        LEFT JOIN LATERAL (
          SELECT * FROM payroll_payouts p
-         WHERE p.payroll_item_id = pi.id
+         WHERE p.payroll_item_id = pi.id AND p.archived_at IS NULL
          ORDER BY (p.status IN ('pending','paid')) DESC, p.created_at DESC
          LIMIT 1
        ) pp ON TRUE
        WHERE pi.employee_id = $1 AND r.status IN ('approved','paid') AND pi.status IN ('approved','paid')
+         AND r.archived_at IS NULL
        ORDER BY r.period_year DESC, r.period_month DESC`,
       [employeeId],
     );
@@ -584,12 +602,13 @@ export const HrmPayrollModel = {
        JOIN payroll_policies p ON p.id = r.policy_version_id
        LEFT JOIN LATERAL (
          SELECT * FROM payroll_payouts pp0
-         WHERE pp0.payroll_item_id = pi.id
+         WHERE pp0.payroll_item_id = pi.id AND pp0.archived_at IS NULL
          ORDER BY (pp0.status IN ('pending','paid')) DESC, pp0.created_at DESC
          LIMIT 1
        ) pp ON TRUE
        WHERE pi.id = $1 AND pi.employee_id = $2
          AND r.status IN ('approved','paid') AND pi.status IN ('approved','paid')
+         AND r.archived_at IS NULL
        LIMIT 1`,
       [itemId, employeeId],
     );
@@ -667,7 +686,7 @@ export const HrmPayrollModel = {
     page: number;
     limit: number;
   }): Promise<{ payouts: PayrollPayoutWithDetails[]; total: number }> {
-    const conditions: string[] = [];
+    const conditions: string[] = [`pr.archived_at IS NULL`, `pp.archived_at IS NULL`];
     const values: unknown[] = [];
     let idx = 1;
     if (filters.runId) {
@@ -686,7 +705,10 @@ export const HrmPayrollModel = {
     const offset = (filters.page - 1) * filters.limit;
     const [countRes, listRes] = await Promise.all([
       query<{ count: string }>(
-        `SELECT COUNT(*)::text AS count FROM payroll_payouts pp ${where}`,
+        `SELECT COUNT(*)::text AS count
+         FROM payroll_payouts pp
+         JOIN payroll_runs pr ON pr.id = pp.payroll_run_id
+         ${where}`,
         values,
       ),
       query<PayrollPayoutWithDetails>(
@@ -729,7 +751,7 @@ export const HrmPayrollModel = {
   ): Promise<PayrollPayoutRecord | null> {
     const { rows } = await runQuery<PayrollPayoutRecord>(
       client,
-      "SELECT * FROM payroll_payouts WHERE payroll_item_id = $1 ORDER BY (status IN ('pending','paid')) DESC, created_at DESC LIMIT 1",
+      "SELECT * FROM payroll_payouts WHERE payroll_item_id = $1 AND archived_at IS NULL ORDER BY (status IN ('pending','paid')) DESC, created_at DESC LIMIT 1",
       [itemId],
     );
     return rows[0] ?? null;
@@ -824,7 +846,7 @@ export const HrmPayrollModel = {
          approved_by = $6,
          destination_masked = COALESCE($7, destination_masked),
          updated_at = NOW()
-       WHERE id = $1 AND status = 'pending'
+       WHERE id = $1 AND status = 'pending' AND archived_at IS NULL
        RETURNING *`,
       [
         id,
@@ -848,10 +870,28 @@ export const HrmPayrollModel = {
     const { rows } = await client.query<PayrollPayoutRecord>(
       `UPDATE payroll_payouts SET
          status = 'cancelled', approved_by = $2, note = COALESCE($3, note), updated_at = NOW()
-       WHERE id = $1 AND status = 'pending' RETURNING *`,
+       WHERE id = $1 AND status = 'pending' AND archived_at IS NULL RETURNING *`,
       [id, actorUserId, note ?? null],
     );
     return rows[0] ?? null;
+  },
+
+  async archivePayout(
+    client: PoolClient,
+    id: string,
+    archivedBy: string,
+  ): Promise<PayrollPayoutRecord | null> {
+    const { rows } = await client.query<PayrollPayoutRecord>(
+      `UPDATE payroll_payouts SET archived_at = NOW(), archived_by = $2, updated_at = NOW()
+       WHERE id = $1 AND archived_at IS NULL RETURNING *`,
+      [id, archivedBy],
+    );
+    return rows[0] ?? null;
+  },
+
+  async deletePayout(client: PoolClient, id: string): Promise<boolean> {
+    const res = await client.query("DELETE FROM payroll_payouts WHERE id = $1", [id]);
+    return (res.rowCount ?? 0) > 0;
   },
 
   async insertLedgerEntries(

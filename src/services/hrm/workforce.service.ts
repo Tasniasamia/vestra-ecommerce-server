@@ -250,6 +250,60 @@ export const HrmWorkforceService = {
     return shift;
   },
 
+  async deleteShift(id: string, actor: Actor) {
+    return withTransaction(async (client) => {
+      const existingRes = await client.query<ShiftRecord>(
+        "SELECT * FROM shifts WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+      const existing = existingRes.rows[0];
+      if (!existing) throw new AppError("Shift not found.", 404);
+
+      const refs = await client.query<{ schedule_refs: number; employee_refs: number }>(
+        `SELECT
+           (SELECT COUNT(*)::int FROM employee_schedules WHERE shift_id = $1) AS schedule_refs,
+           (SELECT COUNT(*)::int FROM employees WHERE assigned_shift_id = $1) AS employee_refs`,
+        [id],
+      );
+      const scheduleRefs = Number(refs.rows[0]?.schedule_refs ?? 0);
+      const employeeRefs = Number(refs.rows[0]?.employee_refs ?? 0);
+
+      if (scheduleRefs > 0 || employeeRefs > 0) {
+        const updated = await HrmWorkforceModel.updateShift(client, id, { isActive: false });
+        await HrmAuditService.record(
+          {
+            ...actorAudit(actor),
+            action: "shift.deactivated",
+            entityType: "shift",
+            entityId: id,
+            oldValues: existing,
+            newValues: updated,
+            metadata: { schedule_refs: scheduleRefs, employee_refs: employeeRefs },
+          },
+          client,
+        );
+        return {
+          id,
+          mode: "deactivated" as const,
+          references: { schedules: scheduleRefs, employees: employeeRefs },
+        };
+      }
+
+      await HrmWorkforceModel.deleteShift(client, id);
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "shift.deleted",
+          entityType: "shift",
+          entityId: id,
+          oldValues: existing,
+        },
+        client,
+      );
+      return { id, mode: "deleted" as const, references: { schedules: 0, employees: 0 } };
+    });
+  },
+
   async updateShift(id: string, input: Partial<CreateShiftInput>, actor: Actor) {
     return withTransaction(async (client) => {
       const existing = await HrmWorkforceModel.findShiftById(id, client);
@@ -301,7 +355,11 @@ export const HrmWorkforceService = {
     page: number;
     limit: number;
   }) {
-    return HrmWorkforceModel.listSchedules({
+    // The admin roster/schedule page lists only persisted schedule records
+    // (history and manually scheduled shifts). Recurring weekly patterns are
+    // still resolved on demand for employees (self schedule, exchange), but
+    // projected future dates are never mixed into this records list.
+    const { schedules, total } = await HrmWorkforceModel.listSchedules({
       from: filters.from,
       to: filters.to,
       employeeId: filters.employee_id,
@@ -309,6 +367,14 @@ export const HrmWorkforceService = {
       page: filters.page,
       limit: filters.limit,
     });
+    return {
+      schedules: schedules.map((row) => ({
+        ...row,
+        is_derived: false,
+        source: "explicit",
+      })),
+      total,
+    };
   },
 
   async createSchedule(input: CreateScheduleInput, actor: Actor) {
@@ -412,8 +478,8 @@ export const HrmWorkforceService = {
     return withTransaction(async (client) => {
       const existing = await HrmWorkforceModel.findScheduleById(id, client);
       if (!existing) throw new AppError("Schedule not found.", 404);
-      if (existing.status !== "scheduled") {
-        throw new AppError("Only active scheduled shifts can be edited.", 400);
+      if (existing.status !== "assigned") {
+        throw new AppError("Only active assigned shifts can be edited.", 400);
       }
       const shiftId = input.shift_id ?? existing.shift_id;
       const workDate = input.work_date ?? existing.work_date;
@@ -650,7 +716,7 @@ export const HrmWorkforceService = {
       const candidates = calendar.days
         .map((day) => day.resolved)
         .filter((s): s is ResolvedSchedule => Boolean(s))
-        .filter((s) => s.status === "scheduled")
+        .filter((s) => s.status === "assigned")
         .filter((s) => {
           const startMs = new Date(s.scheduledStart).getTime();
           const endMs = new Date(s.scheduledEnd).getTime();

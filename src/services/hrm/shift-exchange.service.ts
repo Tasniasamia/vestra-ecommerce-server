@@ -11,6 +11,7 @@ import { todayDhaka } from "../../utils/hrm-date";
 import { HrmAuditService } from "./audit.service";
 import { frontendUrl, hashToken, makeSecureToken } from "./helpers";
 import { HrmNotificationService } from "./notification.service";
+import { materializeResolvedScheduleForDate } from "./schedule-resolver";
 
 interface Actor {
   userId: string;
@@ -227,6 +228,47 @@ export const HrmShiftExchangeService = {
         throw new AppError("You cannot request a shift exchange with yourself.", 400);
       }
 
+      const targetResult = await client.query<
+        HrmEmployeeRecord & { full_name: string; email: string }
+      >(
+        `SELECT e.*, u.full_name, u.email
+         FROM employees e JOIN users u ON u.id = e.user_id
+         WHERE e.id = $1 LIMIT 1`,
+        [input.target_employee_id],
+      );
+      const targetEmployee = targetResult.rows[0];
+      if (!targetEmployee) throw new AppError("Target employee not found.", 404);
+      if (targetEmployee.status === "terminated") {
+        throw new AppError("Cannot exchange shifts with a terminated employee.", 400);
+      }
+      if (!targetEmployee.email) throw new AppError("Target employee has no email address.", 400);
+
+      // Weekly-pattern schedules are virtual (`derived-YYYY-MM-DD`); an
+      // exchange request is a real event, so materialise concrete rows now.
+      const resolveScheduleRef = async (
+        rawId: string,
+        emp: HrmEmployeeRecord,
+      ): Promise<string | null> => {
+        if (rawId.startsWith("derived-")) {
+          const workDate = rawId.slice("derived-".length);
+          const materialized = await materializeResolvedScheduleForDate(
+            client,
+            emp,
+            workDate,
+            actor.userId,
+          );
+          return materialized?.id ?? null;
+        }
+        return rawId;
+      };
+      const requesterScheduleId = await resolveScheduleRef(
+        input.requester_schedule_id,
+        employee,
+      );
+      const targetScheduleId = await resolveScheduleRef(input.target_schedule_id, targetEmployee);
+      if (!requesterScheduleId) throw new AppError("Your selected shift was not found.", 404);
+      if (!targetScheduleId) throw new AppError("Target shift was not found.", 404);
+
       const scheduleRows = await client.query<{
         id: string;
         employee_id: string;
@@ -237,10 +279,10 @@ export const HrmShiftExchangeService = {
          FROM employee_schedules
          WHERE id = ANY($1::uuid[])
          FOR UPDATE`,
-        [[input.requester_schedule_id, input.target_schedule_id]],
+        [[requesterScheduleId, targetScheduleId]],
       );
-      const requesterSchedule = scheduleRows.rows.find((s) => s.id === input.requester_schedule_id);
-      const targetSchedule = scheduleRows.rows.find((s) => s.id === input.target_schedule_id);
+      const requesterSchedule = scheduleRows.rows.find((s) => s.id === requesterScheduleId);
+      const targetSchedule = scheduleRows.rows.find((s) => s.id === targetScheduleId);
       if (!requesterSchedule) throw new AppError("Your selected shift was not found.", 404);
       if (!targetSchedule) throw new AppError("Target shift was not found.", 404);
       if (requesterSchedule.employee_id !== employee.id) {
@@ -249,8 +291,8 @@ export const HrmShiftExchangeService = {
       if (targetSchedule.employee_id !== input.target_employee_id) {
         throw new AppError("Target shift does not belong to the selected employee.", 400);
       }
-      if (requesterSchedule.status !== "scheduled" || targetSchedule.status !== "scheduled") {
-        throw new AppError("Both shifts must be active scheduled shifts.", 409);
+      if (requesterSchedule.status !== "assigned" || targetSchedule.status !== "assigned") {
+        throw new AppError("Both shifts must be active upcoming shifts.", 409);
       }
       const today = todayDhaka();
       if (requesterSchedule.work_date < today || targetSchedule.work_date < today) {
@@ -271,29 +313,10 @@ export const HrmShiftExchangeService = {
         throw new AppError("An open shift exchange already includes one of these shifts.", 409);
       }
 
-      const targetResult = await client.query<{
-        id: string;
-        user_id: string;
-        full_name: string;
-        email: string;
-        status: string;
-      }>(
-        `SELECT e.id, e.user_id, u.full_name, u.email, e.status
-         FROM employees e JOIN users u ON u.id = e.user_id
-         WHERE e.id = $1 LIMIT 1`,
-        [input.target_employee_id],
-      );
-      const target = targetResult.rows[0];
-      if (!target) throw new AppError("Target employee not found.", 404);
-      if (target.status === "terminated") {
-        throw new AppError("Cannot exchange shifts with a terminated employee.", 400);
-      }
-      if (!target.email) throw new AppError("Target employee has no email address.", 400);
-
       const request = await HrmWorkforceModel.createShiftExchange(client, {
         requesterEmployeeId: employee.id,
         requesterScheduleId: requesterSchedule.id,
-        targetEmployeeId: target.id,
+        targetEmployeeId: targetEmployee.id,
         targetScheduleId: targetSchedule.id,
         requesterNote: input.requester_note ?? null,
       });
@@ -304,7 +327,11 @@ export const HrmShiftExchangeService = {
       const token = await issueTokenAndNotify(client, {
         requestId: request.id,
         recipientType: "target",
-        recipient: { userId: target.user_id, email: target.email, fullName: target.full_name },
+        recipient: {
+          userId: targetEmployee.user_id,
+          email: targetEmployee.email,
+          fullName: targetEmployee.full_name,
+        },
         request: details,
       });
 

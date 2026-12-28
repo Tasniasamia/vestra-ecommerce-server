@@ -236,7 +236,7 @@ export const HrmEmployeeModel = {
     return rows;
   },
 
-  async generateEmployeeCode(client: PoolClient): Promise<string> {
+  async generateEmployeeCode(client: Pick<PoolClient, "query">): Promise<string> {
     for (let i = 0; i < 8; i++) {
       const code = `EMP-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
       const { rowCount } = await client.query(
@@ -262,6 +262,7 @@ export const HrmEmployeeModel = {
       managerId?: string | null;
       employmentType?: string;
       workLocation?: string | null;
+      presentAddress?: string | null;
       assignedShiftId?: string | null;
       workingDays?: number[] | null;
       scheduleStartTime?: string | null;
@@ -274,11 +275,11 @@ export const HrmEmployeeModel = {
     const { rows } = await client.query<HrmEmployeeRecord>(
       `INSERT INTO employees
          (user_id, employee_code, department, designation, salary, joined_at, status,
-          termination_date, manager_id, employment_type, work_location,
+          termination_date, manager_id, employment_type, work_location, present_address,
           assigned_shift_id, working_days, schedule_start_time, schedule_end_time,
           schedule_break_minutes, schedule_crosses_midnight, created_by, updated_by)
-       VALUES ($1,$2,$3,$4,$5,COALESCE($6::date, (NOW() AT TIME ZONE 'Asia/Dhaka')::date),$7,$8,$9,$10,$11,
-               $12,$13,$14::time,$15::time,$16,$17,$18,$18)
+       VALUES ($1,$2,$3,$4,$5,COALESCE($6::date, (NOW() AT TIME ZONE 'Asia/Dhaka')::date),$7,$8,$9,$10,$11,$12,
+               $13,$14,$15::time,$16::time,$17,$18,$19,$19)
        RETURNING *`,
       [
         input.userId,
@@ -292,6 +293,7 @@ export const HrmEmployeeModel = {
         input.managerId ?? null,
         input.employmentType ?? "full_time",
         input.workLocation ?? null,
+        input.presentAddress ?? null,
         input.assignedShiftId ?? null,
         input.workingDays ?? null,
         input.scheduleStartTime ?? null,
@@ -317,6 +319,7 @@ export const HrmEmployeeModel = {
       managerId?: string | null;
       employmentType?: string;
       workLocation?: string | null;
+      presentAddress?: string | null;
       assignedShiftId?: string | null;
       workingDays?: number[] | null;
       scheduleStartTime?: string | null;
@@ -343,6 +346,7 @@ export const HrmEmployeeModel = {
     if (input.managerId !== undefined) add("manager_id", input.managerId);
     if (input.employmentType !== undefined) add("employment_type", input.employmentType);
     if (input.workLocation !== undefined) add("work_location", input.workLocation);
+    if (input.presentAddress !== undefined) add("present_address", input.presentAddress);
     if (input.assignedShiftId !== undefined) add("assigned_shift_id", input.assignedShiftId);
     if (input.workingDays !== undefined) add("working_days", input.workingDays);
     if (input.scheduleStartTime !== undefined) add("schedule_start_time", input.scheduleStartTime);

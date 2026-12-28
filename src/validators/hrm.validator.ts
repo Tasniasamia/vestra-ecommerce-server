@@ -121,6 +121,7 @@ export const createEmployeeBodySchema = z
     status: employeeStatusSchema.optional(),
     employment_type: employmentTypeSchema.optional(),
     work_location: z.string().trim().max(160).optional(),
+    present_address: z.string().trim().max(500).optional(),
     assigned_shift_id: uuidSchema.nullable().optional(),
     working_days: workingDaysSchema.nullable().optional(),
     schedule_start_time: timeSchema.nullable().optional(),
@@ -164,6 +165,7 @@ export const updateEmployeeBodySchema = z.object({
   termination_date: dateOnlySchema.nullable().optional(),
   employment_type: employmentTypeSchema.optional(),
   work_location: z.string().trim().max(160).nullable().optional(),
+  present_address: z.string().trim().max(500).nullable().optional(),
   assigned_shift_id: uuidSchema.nullable().optional(),
   working_days: workingDaysSchema.nullable().optional(),
   schedule_start_time: timeSchema.nullable().optional(),
@@ -195,6 +197,27 @@ export const listEmployeesQuerySchema = z.object({
     .optional(),
   sort_dir: z.enum(["asc", "desc"]).optional(),
   ...paginationShape,
+});
+
+/* ------------------------------ Departments ------------------------------ */
+
+export const createDepartmentBodySchema = z.object({
+  name: z.string().trim().min(1, "Department name is required").max(120),
+  description: z.string().trim().max(500).nullable().optional(),
+  is_active: z.boolean().optional(),
+});
+
+export const updateDepartmentBodySchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).nullable().optional(),
+  is_active: z.boolean().optional(),
+});
+
+export const listDepartmentsQuerySchema = z.object({
+  include_inactive: z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((v) => v === true || v === "true" || v === "1"),
 });
 
 /* ------------------------- Shifts & schedules ---------------------------- */
@@ -247,7 +270,7 @@ export const listSchedulesQuerySchema = z.object({
   from: dateOnlySchema.optional(),
   to: dateOnlySchema.optional(),
   employee_id: uuidSchema.optional(),
-  status: z.enum(["scheduled", "completed", "cancelled", "swapped"]).optional(),
+  status: z.enum(["assigned", "completed", "cancelled", "swapped"]).optional(),
   ...paginationShape,
 });
 
@@ -360,26 +383,59 @@ export const updateLeaveTypeBodySchema = z.object({
 const leaveRequestBaseObject = z.object({
   start_date: dateOnlySchema,
   end_date: dateOnlySchema,
+  is_partial_day: z.boolean().default(false),
+  partial_hours: z.coerce.number().finite().min(0.25).max(24).nullable().optional(),
   reason: z.string().trim().min(3, "Please provide a reason").max(1000),
   attachment_url: z.string().trim().url("Attachment must be a valid URL").nullable().optional(),
 });
 
-const leaveDateRangeCheck = (data: { start_date: string; end_date: string }) =>
-  data.end_date >= data.start_date;
+function validateLeaveRequest(
+  data: {
+    start_date: string;
+    end_date: string;
+    is_partial_day?: boolean;
+    partial_hours?: number | null;
+  },
+  ctx: z.RefinementCtx,
+) {
+  if (data.end_date < data.start_date) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["end_date"],
+      message: "end_date must be on or after start_date",
+    });
+  }
+  if (data.is_partial_day) {
+    if (data.start_date !== data.end_date) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["end_date"],
+        message: "Partial-day leave must be requested for a single date",
+      });
+    }
+    if (data.partial_hours === undefined || data.partial_hours === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["partial_hours"],
+        message: "Enter the number of partial hours",
+      });
+    }
+  } else if (data.partial_hours !== undefined && data.partial_hours !== null) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["partial_hours"],
+      message: "Partial hours are only allowed for a partial-day leave request",
+    });
+  }
+}
 
 export const createSelfLeaveRequestBodySchema = leaveRequestBaseObject
   .extend({ leave_type_id: uuidSchema })
-  .refine(leaveDateRangeCheck, {
-    message: "end_date must be on or after start_date",
-    path: ["end_date"],
-  });
+  .superRefine(validateLeaveRequest);
 
 export const createAdminLeaveRequestBodySchema = leaveRequestBaseObject
   .extend({ employee_id: uuidSchema, leave_type_id: uuidSchema })
-  .refine(leaveDateRangeCheck, {
-    message: "end_date must be on or after start_date",
-    path: ["end_date"],
-  });
+  .superRefine(validateLeaveRequest);
 
 export const decisionNoteBodySchema = z.object({
   decision_note: z.string().trim().max(1000).optional(),
@@ -412,9 +468,15 @@ export const adjustLeaveBalanceBodySchema = z.object({
 
 /* ----------------------------- Shift exchange ---------------------------- */
 
+const derivedScheduleRefSchema = z
+  .string()
+  .trim()
+  .regex(/^derived-\d{4}-\d{2}-\d{2}$/, "Invalid schedule reference");
+const scheduleRefSchema = z.union([uuidSchema, derivedScheduleRefSchema]);
+
 export const createShiftExchangeBodySchema = z.object({
-  requester_schedule_id: uuidSchema,
-  target_schedule_id: uuidSchema,
+  requester_schedule_id: scheduleRefSchema,
+  target_schedule_id: scheduleRefSchema,
   target_employee_id: uuidSchema,
   requester_note: z.string().trim().max(500).optional(),
 });
@@ -591,6 +653,8 @@ export const adjustmentParamsSchema = z.object({
 
 /* ---------------------------- Inferred types ----------------------------- */
 
+export type CreateDepartmentInput = z.infer<typeof createDepartmentBodySchema>;
+export type UpdateDepartmentInput = z.infer<typeof updateDepartmentBodySchema>;
 export type CreateEmployeeInput = z.infer<typeof createEmployeeBodySchema>;
 export type UpdateEmployeeInput = z.infer<typeof updateEmployeeBodySchema>;
 export type SalaryRevisionInput = z.infer<typeof salaryRevisionBodySchema>;

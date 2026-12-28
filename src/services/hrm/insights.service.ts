@@ -179,7 +179,7 @@ async function computePerformanceRows(filters: {
       `SELECT employee_id, COUNT(*)::int AS scheduled_days
        FROM employee_schedules
        WHERE work_date >= $1::date AND work_date <= $2::date
-         AND status IN ('scheduled','completed','swapped')
+         AND status IN ('assigned','completed','swapped')
        GROUP BY employee_id`,
       [from, to],
     ),
@@ -520,7 +520,7 @@ export const HrmInsightsService = {
       : null;
 
     const upcomingSchedules = fourteenDayCalendar.days
-      .filter((day) => day.resolved && day.resolved.status === "scheduled")
+      .filter((day) => day.resolved && day.resolved.status === "assigned")
       .map((day) => ({
         id: day.resolved!.scheduleId ?? `derived-${day.date}`,
         employee_id: employeeId,

@@ -1,14 +1,14 @@
 import { Router } from "express";
 import { FaqController } from "../controllers/faq.controller";
-import { requireAuth, requireRole } from "../middlewares/auth.middleware";
+import { requireAuth, requirePermission } from "../middlewares/auth.middleware";
 
 const router = Router();
 
 router.get("/", FaqController.list);
 router.get("/:id", FaqController.getById);
 
-router.post("/", requireAuth, requireRole("admin"), FaqController.create);
-router.put("/:id", requireAuth, requireRole("admin"), FaqController.update);
-router.delete("/:id", requireAuth, requireRole("admin"), FaqController.delete);
+router.post("/", requireAuth, requirePermission("faqs", "create"), FaqController.create);
+router.put("/:id", requireAuth, requirePermission("faqs", "update"), FaqController.update);
+router.delete("/:id", requireAuth, requirePermission("faqs", "delete"), FaqController.delete);
 
 export default router;

@@ -1,17 +1,25 @@
 import { Router } from "express";
 import { ImageStandardController } from "../controllers/image-standard.controller";
-import { requireAuth, requireRole } from "../middlewares/auth.middleware";
+import { requireAuth, requirePermission } from "../middlewares/auth.middleware";
 
 const router = Router();
 
-router.use(requireAuth, requireRole("admin"));
+router.use(requireAuth, requirePermission("products", "view"));
 
 router.get("/", ImageStandardController.list);
 router.get("/resolve", ImageStandardController.resolve);
 router.get("/:id", ImageStandardController.getById);
-router.post("/", ImageStandardController.create);
-router.put("/:id", ImageStandardController.update);
-router.patch("/:id/status", ImageStandardController.toggleStatus);
-router.delete("/:id", ImageStandardController.remove);
+router.post("/", requirePermission("products", "create"), ImageStandardController.create);
+router.put("/:id", requirePermission("products", "update"), ImageStandardController.update);
+router.patch(
+  "/:id/status",
+  requirePermission("products", "update"),
+  ImageStandardController.toggleStatus,
+);
+router.delete(
+  "/:id",
+  requirePermission("products", "delete"),
+  ImageStandardController.remove,
+);
 
 export default router;

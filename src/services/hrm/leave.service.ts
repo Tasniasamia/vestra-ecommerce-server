@@ -54,6 +54,10 @@ function yearOf(date: string): number {
   return Number(date.slice(0, 4));
 }
 
+function round2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 /**
  * Approved leave must be reflected in attendance. Working days in the leave
  * range that have no attendance record yet get an 'absent' row flagged with
@@ -66,6 +70,9 @@ async function syncLeaveAttendance(
   leaveTypeName: string,
   actor: Actor,
 ): Promise<number> {
+  // Partial-day leave is deducted proportionally in payroll and must not mark
+  // the whole day absent in attendance.
+  if (request.is_partial_day) return 0;
   const employee = await HrmEmployeeModel.findById(request.employee_id, client);
   if (!employee) return 0;
   const policy = await HrmPayrollModel.findLatestPolicyForPeriod(request.end_date, client);
@@ -371,6 +378,8 @@ export const HrmLeaveService = {
     leaveTypeId: string;
     startDate: string;
     endDate: string;
+    isPartialDay?: boolean;
+    partialHours?: number | null;
     reason: string;
     attachmentUrl?: string | null;
   }, actor: Actor) {
@@ -380,6 +389,18 @@ export const HrmLeaveService = {
     const year = yearOf(input.startDate);
     if (input.endDate < input.startDate) {
       throw new AppError("Leave end date must be on or after start date.", 400);
+    }
+    const isPartialDay = Boolean(input.isPartialDay);
+    const partialHours = isPartialDay ? Number(input.partialHours ?? 0) : null;
+    if (isPartialDay) {
+      if (input.startDate !== input.endDate) {
+        throw new AppError("Partial-day leave must be requested for a single date.", 400);
+      }
+      if (!partialHours || partialHours <= 0 || partialHours > 24) {
+        throw new AppError("Partial-day hours must be greater than 0 and at most 24.", 400);
+      }
+    } else if (input.partialHours !== undefined && input.partialHours !== null) {
+      throw new AppError("Partial hours are only allowed for partial-day leave.", 400);
     }
     let totalDays = 0;
 
@@ -401,12 +422,23 @@ export const HrmLeaveService = {
         policy?.weekly_off_days ?? [5, 6],
         client,
       );
-      totalDays = workingDates.length;
-      if (totalDays <= 0) {
-        throw new AppError(
-          "Selected leave dates contain no scheduled working days for this employee.",
-          400,
-        );
+      if (isPartialDay) {
+        const isScheduledWorkingDay = workingDates.some((d) => d.date === input.startDate);
+        if (!isScheduledWorkingDay) {
+          throw new AppError(
+            "Selected partial-day leave date is not a scheduled working day for this employee.",
+            400,
+          );
+        }
+        totalDays = round2((partialHours as number) / 8);
+      } else {
+        totalDays = workingDates.length;
+        if (totalDays <= 0) {
+          throw new AppError(
+            "Selected leave dates contain no scheduled working days for this employee.",
+            400,
+          );
+        }
       }
 
       const overlapping = await HrmWorkforceModel.hasOverlappingLeave(
@@ -432,6 +464,8 @@ export const HrmLeaveService = {
         startDate: input.startDate,
         endDate: input.endDate,
         totalDays,
+        isPartialDay,
+        partialHours,
         reason: input.reason,
         attachmentUrl: input.attachmentUrl ?? null,
       });
@@ -458,11 +492,15 @@ export const HrmLeaveService = {
       excludeUserId: actor.userId,
       type: "hrm_leave_requested",
       title: "New leave request",
-      body: `${details?.employee_name ?? leaveRequest.employeeName} requested ${totalDays} day(s) of ${leaveRequest.leaveTypeName} from ${input.startDate} to ${input.endDate}.`,
+      body: isPartialDay
+        ? `${details?.employee_name ?? leaveRequest.employeeName} requested ${partialHours} hour(s) partial-day ${leaveRequest.leaveTypeName} on ${input.startDate}.`
+        : `${details?.employee_name ?? leaveRequest.employeeName} requested ${totalDays} day(s) of ${leaveRequest.leaveTypeName} from ${input.startDate} to ${input.endDate}.`,
       email: true,
       emailSubject: `Leave request: ${details?.employee_name ?? "Employee"} (${input.startDate} to ${input.endDate})`,
       emailLines: [
-        `${details?.employee_name ?? "An employee"} requested ${totalDays} day(s) of ${leaveRequest.leaveTypeName}.`,
+        isPartialDay
+          ? `${details?.employee_name ?? "An employee"} requested ${partialHours} hour(s) partial-day ${leaveRequest.leaveTypeName} (${totalDays} day equivalent).`
+          : `${details?.employee_name ?? "An employee"} requested ${totalDays} day(s) of ${leaveRequest.leaveTypeName}.`,
         `Dates: ${input.startDate} to ${input.endDate}`,
         `Reason: ${input.reason}`,
       ],
@@ -477,6 +515,8 @@ export const HrmLeaveService = {
         leaveTypeId: input.leave_type_id,
         startDate: input.start_date,
         endDate: input.end_date,
+        isPartialDay: input.is_partial_day,
+        partialHours: input.partial_hours ?? null,
         reason: input.reason,
         attachmentUrl: input.attachment_url ?? null,
       },
@@ -491,6 +531,8 @@ export const HrmLeaveService = {
         leaveTypeId: input.leave_type_id,
         startDate: input.start_date,
         endDate: input.end_date,
+        isPartialDay: input.is_partial_day,
+        partialHours: input.partial_hours ?? null,
         reason: input.reason,
         attachmentUrl: input.attachment_url ?? null,
       },

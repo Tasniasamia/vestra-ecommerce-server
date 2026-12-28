@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { OrderController } from "../controllers/order.controller";
-import { requireAuth, requireRole } from "../middlewares/auth.middleware";
+import { requireAuth, requirePermission } from "../middlewares/auth.middleware";
 
 const router = Router();
 
@@ -10,8 +10,12 @@ router.post("/confirm-payment", OrderController.confirmPayment);
 router.get("/mine", OrderController.myOrders);
 
 // Admin routes must be registered before the generic /:idOrNumber route.
-router.get("/admin", requireRole("admin"), OrderController.adminList);
-router.patch("/admin/:id/status", requireRole("admin"), OrderController.adminUpdateStatus);
+router.get("/admin", requirePermission("orders", "view"), OrderController.adminList);
+router.patch(
+  "/admin/:id/status",
+  requirePermission("orders", "update"),
+  OrderController.adminUpdateStatus,
+);
 
 router.get("/:idOrNumber", OrderController.getOne);
 

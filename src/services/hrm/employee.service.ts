@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { query, runQuery, withTransaction } from "../../config/db";
+import { pool, query, runQuery, withTransaction } from "../../config/db";
 import { HrmEmployeeModel, type SalaryRevisionRecord } from "../../models/hrm/employee.model";
 import { PermissionModel, type EmployeePermissionRow } from "../../models/permission.model";
 import { TokenModel } from "../../models/token.model";
@@ -15,12 +15,9 @@ import type {
 import type { HrmEmployeeRecord, PermissionModule, UserRecord } from "../../types";
 import { AppError } from "../../utils/AppError";
 import { hashPassword } from "../../utils/crypto";
-import { addDays, formatTimeForDb, todayDhaka } from "../../utils/hrm-date";
+import { formatTimeForDb, todayDhaka } from "../../utils/hrm-date";
 import { HrmWorkforceModel, type ShiftRecord } from "../../models/hrm/workforce.model";
-import {
-  buildWorkConfigFromEmployee,
-  materializeWeeklySchedules,
-} from "./schedule-resolver";
+import { buildWorkConfigFromEmployee } from "./schedule-resolver";
 
 interface Actor {
   userId: string;
@@ -40,8 +37,16 @@ function actorAudit(actor: Actor) {
   };
 }
 
-/** How far ahead auto-materialised weekly roster rows are generated. */
-const MATERIALIZE_DAYS = 60;
+/** Keep the department directory in sync with free-text assignment. */
+async function ensureDepartmentExists(client: PoolClient, name: string | null | undefined) {
+  const trimmed = name?.trim();
+  if (!trimmed) return;
+  await client.query(
+    `INSERT INTO departments (name) VALUES ($1)
+     ON CONFLICT (name) DO NOTHING`,
+    [trimmed],
+  );
+}
 
 function normalizeWorkingDaysInput(value: number[] | null | undefined): number[] | null | undefined {
   if (value === undefined) return undefined;
@@ -120,6 +125,7 @@ async function validateWorkConfig(
       schedule_break_minutes: employeeLike.schedule_break_minutes ?? null,
       schedule_crosses_midnight: employeeLike.schedule_crosses_midnight ?? null,
       work_location: null,
+      present_address: null,
       termination_date: null,
       created_by: null,
       updated_by: null,
@@ -185,6 +191,11 @@ export const HrmEmployeeService = {
     return HrmEmployeeModel.listSimpleActive();
   },
 
+  /** Generate a unique candidate employee code for the create form. */
+  async previewEmployeeCode(): Promise<string> {
+    return HrmEmployeeModel.generateEmployeeCode(pool);
+  },
+
   async getDetail(id: string) {
     const employee = await HrmEmployeeModel.findByIdWithUser(id);
     if (!employee) throw new AppError("Employee not found.", 404);
@@ -226,6 +237,7 @@ export const HrmEmployeeService = {
         schedule_break_minutes: (employee.schedule_break_minutes as number | null) ?? null,
         schedule_crosses_midnight: (employee.schedule_crosses_midnight as boolean | null) ?? null,
         work_location: (employee.work_location as string | null) ?? null,
+        present_address: (employee.present_address as string | null) ?? null,
         termination_date: (employee.termination_date as string | null) ?? null,
         created_by: null,
         updated_by: null,
@@ -354,6 +366,7 @@ export const HrmEmployeeService = {
             managerId: null,
             employmentType: input.employment_type ?? "full_time",
             workLocation: input.work_location ?? null,
+            presentAddress: input.present_address ?? null,
             assignedShiftId: input.assigned_shift_id ?? null,
             workingDays,
             scheduleStartTime,
@@ -369,6 +382,7 @@ export const HrmEmployeeService = {
           throw err;
         }
         employeeId = employee.id;
+        await ensureDepartmentExists(client, employee.department);
 
         await HrmEmployeeModel.insertSalaryRevision(client, {
           employeeId: employee.id,
@@ -385,17 +399,6 @@ export const HrmEmployeeService = {
           reason: "Initial salary structure",
           createdBy: actor.userId,
         });
-
-        if (employee.status !== "terminated") {
-          const today = todayDhaka();
-          await materializeWeeklySchedules(
-            client,
-            employee,
-            today,
-            addDays(today, MATERIALIZE_DAYS),
-            null,
-          );
-        }
 
         await HrmAuditService.record(
           {
@@ -541,6 +544,7 @@ export const HrmEmployeeService = {
           terminationDate,
           employmentType: input.employment_type,
           workLocation: input.work_location,
+          presentAddress: input.present_address,
           assignedShiftId: input.assigned_shift_id,
           workingDays:
             input.working_days !== undefined
@@ -569,25 +573,7 @@ export const HrmEmployeeService = {
         throw err;
       }
       if (!result) throw new AppError("Employee not found.", 404);
-
-      if (scheduleTouched && result.status !== "terminated") {
-        // Replace only auto-materialised future roster rows; explicit admin
-        // roster rows (created_by set) are preserved.
-        const today = todayDhaka();
-        await client.query(
-          `DELETE FROM employee_schedules
-           WHERE employee_id = $1 AND work_date >= $2::date AND work_date <= $3::date
-             AND status = 'scheduled' AND source_schedule_id IS NULL AND created_by IS NULL`,
-          [id, today, addDays(today, MATERIALIZE_DAYS)],
-        );
-        await materializeWeeklySchedules(
-          client,
-          result,
-          today,
-          addDays(today, MATERIALIZE_DAYS),
-          null,
-        );
-      }
+      await ensureDepartmentExists(client, input.department);
 
       await HrmAuditService.record(
         {
@@ -723,6 +709,7 @@ export const HrmEmployeeService = {
 
       const newDesignation = input.designation ?? employee.designation;
       const newDepartment = input.department ?? employee.department;
+      await ensureDepartmentExists(client, newDepartment);
       await client.query(
         `UPDATE employees
          SET salary = $2, designation = $3, department = $4, updated_by = $5, updated_at = NOW()
