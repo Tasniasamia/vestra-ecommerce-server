@@ -103,6 +103,7 @@ export interface PayrollItemWithPayout extends PayrollItemRecord {
   payout_id: string | null;
   payout_status: string | null;
   payout_provider: string | null;
+  payout_payment_status: string | null;
   payout_reference: string | null;
   payout_method: string | null;
   payout_destination_masked: string | null;
@@ -140,7 +141,7 @@ export interface PayrollPayoutRecord {
   employee_id: string;
   amount: string;
   currency: string;
-  provider: string;
+  provider: "stripe" | "cash" | string;
   status: "pending" | "paid" | "failed" | "cancelled";
   idempotency_key: string;
   provider_reference: string | null;
@@ -152,6 +153,16 @@ export interface PayrollPayoutRecord {
   paid_at: string | null;
   archived_at: string | null;
   archived_by: string | null;
+  stripe_checkout_session_id: string | null;
+  stripe_payment_intent_id: string | null;
+  stripe_payment_status: string | null;
+  stripe_checkout_url: string | null;
+  transaction_reference: string | null;
+  payment_status: string;
+  failure_reason: string | null;
+  confirmed_at: string | null;
+  confirmed_by_user_id: string | null;
+  cancelled_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -160,9 +171,25 @@ export interface PayrollPayoutWithDetails extends PayrollPayoutRecord {
   employee_name: string;
   employee_code: string | null;
   employee_user_id: string;
+  employee_email: string;
   period_year: number;
   period_month: number;
   payroll_item_net_pay: string;
+}
+
+export interface PayoutConfirmationTokenRecord {
+  id: string;
+  payout_id: string;
+  employee_id: string;
+  user_id: string;
+  email: string;
+  token_hash: string;
+  expires_at: string;
+  used_at: string | null;
+  confirmed_at: string | null;
+  cancelled_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
 }
 
 export interface PayrollItemInsert {
@@ -461,6 +488,7 @@ export const HrmPayrollModel = {
       client,
       `SELECT pi.*,
               pp.id AS payout_id, pp.status AS payout_status, pp.provider AS payout_provider,
+              pp.payment_status AS payout_payment_status,
               pp.provider_reference AS payout_reference, pp.payment_method AS payout_method,
               pp.destination_masked AS payout_destination_masked, pp.note AS payout_note,
               pp.paid_at AS payout_paid_at, pp.created_at AS payout_created_at
@@ -568,7 +596,9 @@ export const HrmPayrollModel = {
   async listEmployeePayslips(employeeId: string): Promise<EmployeePayslipRecord[]> {
     const { rows } = await query<EmployeePayslipRecord>(
       `SELECT pi.*, r.period_year, r.period_month, r.period_start, r.period_end, r.pay_date,
-              pp.id AS payout_id, pp.status AS payout_status, pp.provider_reference AS payout_reference,
+              pp.id AS payout_id, pp.status AS payout_status, pp.provider AS payout_provider,
+              pp.payment_status AS payout_payment_status,
+              pp.provider_reference AS payout_reference,
               pp.payment_method AS payout_method, pp.destination_masked AS payout_destination_masked,
               pp.paid_at AS payout_paid_at
        FROM payroll_items pi
@@ -594,7 +624,9 @@ export const HrmPayrollModel = {
     const { rows } = await query<Record<string, unknown>>(
       `SELECT pi.*, r.period_year, r.period_month, r.period_start, r.period_end, r.pay_date,
               r.status AS run_status, r.policy_version_id, p.version AS policy_version,
-              pp.id AS payout_id, pp.status AS payout_status, pp.provider_reference AS payout_reference,
+              pp.id AS payout_id, pp.status AS payout_status, pp.provider AS payout_provider,
+              pp.payment_status AS payout_payment_status,
+              pp.provider_reference AS payout_reference,
               pp.payment_method AS payout_method, pp.destination_masked AS payout_destination_masked,
               pp.paid_at AS payout_paid_at
        FROM payroll_items pi
@@ -683,6 +715,8 @@ export const HrmPayrollModel = {
     runId?: string;
     employeeId?: string;
     status?: string;
+    provider?: string;
+    paymentStatus?: string;
     page: number;
     limit: number;
   }): Promise<{ payouts: PayrollPayoutWithDetails[]; total: number }> {
@@ -701,6 +735,14 @@ export const HrmPayrollModel = {
       conditions.push(`pp.status = $${idx++}`);
       values.push(filters.status);
     }
+    if (filters.provider) {
+      conditions.push(`pp.provider = $${idx++}`);
+      values.push(filters.provider);
+    }
+    if (filters.paymentStatus) {
+      conditions.push(`pp.payment_status = $${idx++}`);
+      values.push(filters.paymentStatus);
+    }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const offset = (filters.page - 1) * filters.limit;
     const [countRes, listRes] = await Promise.all([
@@ -712,7 +754,8 @@ export const HrmPayrollModel = {
         values,
       ),
       query<PayrollPayoutWithDetails>(
-        `SELECT pp.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+        `SELECT pp.*, u.full_name AS employee_name, u.email AS employee_email,
+                e.employee_code, e.user_id AS employee_user_id,
                 pr.period_year, pr.period_month, pi.net_pay AS payroll_item_net_pay
          FROM payroll_payouts pp
          JOIN employees e ON e.id = pp.employee_id
@@ -741,6 +784,30 @@ export const HrmPayrollModel = {
     const { rows } = await client.query<PayrollPayoutRecord>(
       "SELECT * FROM payroll_payouts WHERE id = $1 FOR UPDATE",
       [id],
+    );
+    return rows[0] ?? null;
+  },
+
+  async findPayoutBySessionId(
+    sessionId: string,
+    client?: PoolClient,
+  ): Promise<PayrollPayoutRecord | null> {
+    const { rows } = await runQuery<PayrollPayoutRecord>(
+      client,
+      "SELECT * FROM payroll_payouts WHERE stripe_checkout_session_id = $1 LIMIT 1",
+      [sessionId],
+    );
+    return rows[0] ?? null;
+  },
+
+  async findPayoutByPaymentIntentId(
+    paymentIntentId: string,
+    client?: PoolClient,
+  ): Promise<PayrollPayoutRecord | null> {
+    const { rows } = await runQuery<PayrollPayoutRecord>(
+      client,
+      "SELECT * FROM payroll_payouts WHERE stripe_payment_intent_id = $1 LIMIT 1",
+      [paymentIntentId],
     );
     return rows[0] ?? null;
   },
@@ -775,7 +842,8 @@ export const HrmPayrollModel = {
   ): Promise<PayrollPayoutWithDetails | null> {
     const { rows } = await runQuery<PayrollPayoutWithDetails>(
       client,
-      `SELECT pp.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+      `SELECT pp.*, u.full_name AS employee_name, u.email AS employee_email,
+              e.employee_code, e.user_id AS employee_user_id,
               pr.period_year, pr.period_month, pi.net_pay AS payroll_item_net_pay
        FROM payroll_payouts pp
        JOIN employees e ON e.id = pp.employee_id
@@ -798,6 +866,8 @@ export const HrmPayrollModel = {
       currency: string;
       provider: string;
       idempotencyKey: string;
+      paymentMethod?: string | null;
+      paymentStatus?: string;
       destinationMasked?: string | null;
       note?: string | null;
       requestedBy: string;
@@ -806,8 +876,8 @@ export const HrmPayrollModel = {
     const { rows } = await client.query<PayrollPayoutRecord>(
       `INSERT INTO payroll_payouts
          (payroll_item_id, payroll_run_id, employee_id, amount, currency, provider,
-          idempotency_key, destination_masked, note, requested_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          idempotency_key, payment_method, payment_status, destination_masked, note, requested_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
       [
         input.payrollItemId,
         input.runId,
@@ -816,6 +886,8 @@ export const HrmPayrollModel = {
         input.currency,
         input.provider,
         input.idempotencyKey,
+        input.paymentMethod ?? input.provider,
+        input.paymentStatus ?? "pending",
         input.destinationMasked ?? null,
         input.note ?? null,
         input.requestedBy,
@@ -824,38 +896,163 @@ export const HrmPayrollModel = {
     return rows[0];
   },
 
+  async attachStripeCheckoutSession(
+    client: PoolClient,
+    id: string,
+    input: {
+      sessionId: string;
+      checkoutUrl: string;
+      paymentIntentId?: string | null;
+      stripePaymentStatus?: string | null;
+      paymentStatus?: string;
+    },
+  ): Promise<PayrollPayoutRecord | null> {
+    const { rows } = await client.query<PayrollPayoutRecord>(
+      `UPDATE payroll_payouts SET
+         stripe_checkout_session_id = $2,
+         stripe_checkout_url = $3,
+         stripe_payment_intent_id = COALESCE($4, stripe_payment_intent_id),
+         stripe_payment_status = COALESCE($5, stripe_payment_status),
+         payment_status = COALESCE($6, payment_status),
+         payment_method = 'stripe',
+         updated_at = NOW()
+       WHERE id = $1 AND status = 'pending' AND archived_at IS NULL
+       RETURNING *`,
+      [
+        id,
+        input.sessionId,
+        input.checkoutUrl,
+        input.paymentIntentId ?? null,
+        input.stripePaymentStatus ?? null,
+        input.paymentStatus ?? null,
+      ],
+    );
+    return rows[0] ?? null;
+  },
+
+  async updateStripePayoutStatus(
+    client: PoolClient,
+    id: string,
+    input: {
+      sessionId?: string | null;
+      paymentIntentId?: string | null;
+      stripePaymentStatus?: string | null;
+      paymentStatus?: string | null;
+      failureReason?: string | null;
+      note?: string | null;
+    },
+  ): Promise<PayrollPayoutRecord | null> {
+    const { rows } = await client.query<PayrollPayoutRecord>(
+      `UPDATE payroll_payouts SET
+         stripe_checkout_session_id = COALESCE($2, stripe_checkout_session_id),
+         stripe_payment_intent_id = COALESCE($3, stripe_payment_intent_id),
+         stripe_payment_status = COALESCE($4, stripe_payment_status),
+         payment_status = COALESCE($5, payment_status),
+         failure_reason = COALESCE($6, failure_reason),
+         note = COALESCE($7, note),
+         updated_at = NOW()
+       WHERE id = $1 AND status = 'pending' AND archived_at IS NULL
+       RETURNING *`,
+      [
+        id,
+        input.sessionId ?? null,
+        input.paymentIntentId ?? null,
+        input.stripePaymentStatus ?? null,
+        input.paymentStatus ?? null,
+        input.failureReason ?? null,
+        input.note ?? null,
+      ],
+    );
+    return rows[0] ?? null;
+  },
+
   async recordPayoutPaid(
     client: PoolClient,
     id: string,
     input: {
       providerReference: string;
+      transactionReference?: string | null;
+      paymentIntentId?: string | null;
+      stripePaymentStatus?: string | null;
       paymentMethod: string;
+      paymentStatus?: string;
       note?: string | null;
       paidAt?: string | null;
-      approvedBy: string;
+      confirmedAt?: string | null;
+      confirmedByUserId?: string | null;
+      approvedBy?: string | null;
       destinationMasked?: string | null;
     },
   ): Promise<PayrollPayoutRecord | null> {
     const { rows } = await client.query<PayrollPayoutRecord>(
       `UPDATE payroll_payouts SET
          status = 'paid',
-         provider_reference = $2,
-         payment_method = $3,
-         note = COALESCE($4, note),
-         paid_at = COALESCE($5::timestamptz, NOW()),
-         approved_by = $6,
-         destination_masked = COALESCE($7, destination_masked),
+         payment_status = $2,
+         provider_reference = $3,
+         transaction_reference = COALESCE($4, transaction_reference),
+         stripe_payment_intent_id = COALESCE($5, stripe_payment_intent_id),
+         stripe_payment_status = COALESCE($6, stripe_payment_status),
+         payment_method = $7,
+         note = COALESCE($8, note),
+         paid_at = COALESCE($9::timestamptz, NOW()),
+         confirmed_at = COALESCE($10::timestamptz, confirmed_at),
+         confirmed_by_user_id = COALESCE($11, confirmed_by_user_id),
+         approved_by = COALESCE($12, approved_by),
+         destination_masked = COALESCE($13, destination_masked),
          updated_at = NOW()
        WHERE id = $1 AND status = 'pending' AND archived_at IS NULL
        RETURNING *`,
       [
         id,
+        input.paymentStatus ?? "paid",
         input.providerReference,
+        input.transactionReference ?? null,
+        input.paymentIntentId ?? null,
+        input.stripePaymentStatus ?? null,
         input.paymentMethod,
         input.note ?? null,
         input.paidAt ?? null,
-        input.approvedBy,
+        input.confirmedAt ?? null,
+        input.confirmedByUserId ?? null,
+        input.approvedBy ?? null,
         input.destinationMasked ?? null,
+      ],
+    );
+    return rows[0] ?? null;
+  },
+
+  async failPayout(
+    client: PoolClient,
+    id: string,
+    input: {
+      status: "failed" | "cancelled";
+      paymentStatus?: string;
+      stripePaymentStatus?: string | null;
+      failureReason?: string | null;
+      note?: string | null;
+      actorUserId?: string | null;
+    },
+  ): Promise<PayrollPayoutRecord | null> {
+    const { rows } = await client.query<PayrollPayoutRecord>(
+      `UPDATE payroll_payouts SET
+         status = $2,
+         payment_status = COALESCE($3, $2),
+         stripe_payment_status = COALESCE($4, stripe_payment_status),
+         failure_reason = COALESCE($5, failure_reason),
+         note = COALESCE($6, note),
+         approved_by = COALESCE($7, approved_by),
+         cancelled_at = CASE WHEN $2 = 'cancelled' THEN COALESCE(cancelled_at, NOW()) ELSE cancelled_at END,
+         updated_at = NOW()
+       WHERE id = $1 AND status = 'pending' AND archived_at IS NULL
+       RETURNING *`,
+      [
+        id,
+        input.status,
+        input.paymentStatus ?? null,
+        input.stripePaymentStatus ?? null,
+        input.failureReason ?? null,
+        input.note ?? null,
+        input.actorUserId ?? null,
       ],
     );
     return rows[0] ?? null;
@@ -869,11 +1066,108 @@ export const HrmPayrollModel = {
   ): Promise<PayrollPayoutRecord | null> {
     const { rows } = await client.query<PayrollPayoutRecord>(
       `UPDATE payroll_payouts SET
-         status = 'cancelled', approved_by = $2, note = COALESCE($3, note), updated_at = NOW()
+         status = 'cancelled',
+         payment_status = CASE WHEN payment_status = 'employee_confirmed' THEN payment_status ELSE 'cancelled' END,
+         cancelled_at = COALESCE(cancelled_at, NOW()),
+         approved_by = $2,
+         note = COALESCE($3, note),
+         updated_at = NOW()
        WHERE id = $1 AND status = 'pending' AND archived_at IS NULL RETURNING *`,
       [id, actorUserId, note ?? null],
     );
     return rows[0] ?? null;
+  },
+
+  /* --------------------- Cash payout confirmation tokens ------------------ */
+
+  async insertPayoutToken(
+    client: PoolClient,
+    input: {
+      payoutId: string;
+      employeeId: string;
+      userId: string;
+      email: string;
+      tokenHash: string;
+      expiresAt: string;
+    },
+  ): Promise<PayoutConfirmationTokenRecord> {
+    const { rows } = await client.query<PayoutConfirmationTokenRecord>(
+      `INSERT INTO payout_confirmation_tokens
+         (payout_id, employee_id, user_id, email, token_hash, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [
+        input.payoutId,
+        input.employeeId,
+        input.userId,
+        input.email,
+        input.tokenHash,
+        input.expiresAt,
+      ],
+    );
+    return rows[0];
+  },
+
+  async findPayoutTokenByHash(
+    tokenHash: string,
+    client?: PoolClient,
+  ): Promise<PayoutConfirmationTokenRecord | null> {
+    const { rows } = await runQuery<PayoutConfirmationTokenRecord>(
+      client,
+      "SELECT * FROM payout_confirmation_tokens WHERE token_hash = $1 LIMIT 1",
+      [tokenHash],
+    );
+    return rows[0] ?? null;
+  },
+
+  async findPayoutTokenForUpdate(
+    client: PoolClient,
+    tokenHash: string,
+  ): Promise<PayoutConfirmationTokenRecord | null> {
+    const { rows } = await client.query<PayoutConfirmationTokenRecord>(
+      "SELECT * FROM payout_confirmation_tokens WHERE token_hash = $1 FOR UPDATE",
+      [tokenHash],
+    );
+    return rows[0] ?? null;
+  },
+
+  async markPayoutTokenConfirmed(
+    client: PoolClient,
+    id: string,
+  ): Promise<PayoutConfirmationTokenRecord | null> {
+    const { rows } = await client.query<PayoutConfirmationTokenRecord>(
+      `UPDATE payout_confirmation_tokens SET
+         used_at = NOW(), confirmed_at = NOW()
+       WHERE id = $1 AND used_at IS NULL AND cancelled_at IS NULL AND revoked_at IS NULL
+       RETURNING *`,
+      [id],
+    );
+    return rows[0] ?? null;
+  },
+
+  async markPayoutTokenCancelled(
+    client: PoolClient,
+    id: string,
+  ): Promise<PayoutConfirmationTokenRecord | null> {
+    const { rows } = await client.query<PayoutConfirmationTokenRecord>(
+      `UPDATE payout_confirmation_tokens SET cancelled_at = NOW()
+       WHERE id = $1 AND used_at IS NULL AND cancelled_at IS NULL AND revoked_at IS NULL
+       RETURNING *`,
+      [id],
+    );
+    return rows[0] ?? null;
+  },
+
+  async revokePayoutTokens(
+    client: PoolClient,
+    payoutId: string,
+  ): Promise<void> {
+    await client.query(
+      `UPDATE payout_confirmation_tokens
+          SET revoked_at = NOW()
+        WHERE payout_id = $1
+          AND revoked_at IS NULL AND used_at IS NULL AND cancelled_at IS NULL`,
+      [payoutId],
+    );
   },
 
   async archivePayout(
@@ -904,7 +1198,7 @@ export const HrmPayrollModel = {
       amount: number;
       currency: string;
       memo: string;
-      createdBy: string;
+      createdBy: string | null;
     }>,
   ): Promise<void> {
     for (const entry of entries) {

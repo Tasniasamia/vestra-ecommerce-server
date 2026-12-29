@@ -28,7 +28,6 @@ import type {
   PerformanceSettingsInput,
   ReplacePermissionsInput,
   SalaryRevisionInput,
-  SettlePayoutInput,
   UpdateAttendanceInput,
   UpdateDepartmentInput,
   UpdateEmployeeInput,
@@ -73,7 +72,6 @@ import {
   performanceSettingsBodySchema,
   replacePermissionsBodySchema,
   salaryRevisionBodySchema,
-  settlePayoutBodySchema,
   updateAttendanceBodySchema,
   updateEmployeeBodySchema,
   updateHolidayBodySchema,
@@ -826,25 +824,54 @@ export const HrmController = {
   createPayout: asyncHandler(async (req: Request, res: Response) => {
     const body = req.body as CreatePayoutInput;
     const result = await HrmPayrollService.createPayout(body, getActor(req));
-    const settledImmediately = result.payout.status === "paid";
+    const provider = result.payout.provider;
     return res.status(result.duplicate ? 200 : 201).json({
       success: true,
       message: result.duplicate
         ? "Duplicate payout request returned the existing payout."
-        : settledImmediately
-          ? "Payout confirmed by the payment provider and recorded as paid."
-          : "Payout instruction created. Settle it after executing the real payment.",
+        : provider === "stripe"
+          ? "Stripe Checkout Session created. Redirecting to Stripe to complete payment."
+          : "Cash payout created and a secure confirmation link was emailed to the employee.",
       data: result,
     });
   }),
 
-  settlePayout: asyncHandler(async (req: Request, res: Response) => {
+  verifyPayout: asyncHandler(async (req: Request, res: Response) => {
     const id = req.params.id as string;
-    const body = req.body as SettlePayoutInput;
-    const detail = await HrmPayrollService.settlePayout(id, body, getActor(req));
+    const detail = await HrmPayrollService.verifyStripePayout(id, getActor(req));
+    const paid = detail.payout.status === "paid";
     return res.status(200).json({
       success: true,
-      message: "Payout settled and recorded successfully.",
+      message: paid
+        ? "Stripe payment verified. Payout marked as paid."
+        : "Stripe Checkout Session status checked. Payment is not complete yet.",
+      data: detail,
+    });
+  }),
+
+  previewPayoutToken: asyncHandler(async (req: Request, res: Response) => {
+    const token = req.params.token as string;
+    const result = await HrmPayrollService.previewPayoutToken(token, req.user!.sub);
+    return res.status(200).json({ success: true, data: result });
+  }),
+
+  confirmPayoutToken: asyncHandler(async (req: Request, res: Response) => {
+    const token = req.params.token as string;
+    const detail = await HrmPayrollService.confirmPayoutToken(token, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message:
+        "Cash payout confirmation recorded. This is an employee confirmation, not a gateway-verified money transfer.",
+      data: detail,
+    });
+  }),
+
+  cancelPayoutToken: asyncHandler(async (req: Request, res: Response) => {
+    const token = req.params.token as string;
+    const detail = await HrmPayrollService.cancelPayoutToken(token, getActor(req));
+    return res.status(200).json({
+      success: true,
+      message: "Payout cancelled. No payment was made and the confirmation link is no longer valid.",
       data: detail,
     });
   }),
@@ -926,4 +953,3 @@ void createPayrollPolicyBodySchema;
 void createPayrollRunBodySchema;
 void createPayrollAdjustmentBodySchema;
 void createPayoutBodySchema;
-void settlePayoutBodySchema;

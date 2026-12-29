@@ -11,7 +11,10 @@ import { HrmInsightsService } from "../services/hrm/insights.service";
 import { AppError } from "../utils/AppError";
 import { asyncHandler } from "../utils/asyncHandler";
 import { addDays, todayDhaka } from "../utils/hrm-date";
-import { resolveScheduleCalendar } from "../services/hrm/schedule-resolver";
+import {
+  loadEmployeeWorkConfig,
+  resolveScheduleCalendar,
+} from "../services/hrm/schedule-resolver";
 import { getActor, getEmployee, paginationMeta } from "./hrm.helpers";
 import {
   listSelfSchedulesQuerySchema,
@@ -42,78 +45,37 @@ export const HrmSelfController = {
     const from = query.from ?? addDays(today, -31);
     const to = query.to ?? addDays(today, 31);
     if (to < from) throw new AppError("to date must be on or after from date.", 400);
-    const calendar = await resolveScheduleCalendar(employee, from, to);
-    const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
+
+    // Materialise today's applicable schedule (and the next applicable day
+    // only after today's scheduled window has ended), then return persisted
+    // records only. Never fabricates derived future rows for the whole range.
+    await HrmWorkforceService.ensureScheduleRecordsForEmployee(employee);
+    const rows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
       employee.id,
       from,
       to,
     );
-    const explicitById = new Map(explicitRows.map((row) => [row.id, row]));
-    const schedules: Array<Record<string, unknown>> = [];
-
-    // Resolved days cover both explicit roster rows and the employee's weekly
-    // work pattern (assigned shift + working days + custom times/break), so
-    // the schedule view is never blank for configured employees.
-    for (const day of calendar.days) {
-      if (day.resolved) {
-        const explicit = day.resolved.scheduleId
-          ? explicitById.get(day.resolved.scheduleId)
-          : undefined;
-        if (explicit) {
-          schedules.push({
-            ...explicit,
-            scheduled_start: day.resolved.scheduledStart,
-            scheduled_end: day.resolved.scheduledEnd,
-            break_minutes: day.resolved.breakMinutes,
-            is_derived: false,
-            source: "explicit",
-          });
-        } else {
-          schedules.push({
-            id: `derived-${day.date}`,
-            employee_id: employee.id,
-            employee_name: "",
-            employee_code: employee.employee_code ?? null,
-            employee_user_id: employee.user_id,
-            shift_id: day.resolved.shiftId,
-            shift_name: day.resolved.shiftName,
-            work_date: day.date,
-            scheduled_start: day.resolved.scheduledStart,
-            scheduled_end: day.resolved.scheduledEnd,
-            status: day.resolved.status,
-            break_minutes: day.resolved.breakMinutes,
-            source_schedule_id: null,
-            created_by: null,
-            is_derived: true,
-            source: day.resolved.source,
-          });
-        }
-      } else if (day.explicitCancelled || day.explicitSwapped) {
-        const explicit = explicitRows.find(
-          (row) =>
-            String(row.work_date).slice(0, 10) === day.date &&
-            row.status === (day.explicitStatus ?? row.status),
-        );
-        if (explicit) {
-          schedules.push({ ...explicit, is_derived: false, source: "explicit" });
-        }
-      }
-    }
-    schedules.sort((a, b) =>
-      String(a.scheduled_start).localeCompare(String(b.scheduled_start)),
-    );
+    const schedules = rows
+      .map((row) => ({
+        ...row,
+        is_derived: false,
+        source: "explicit",
+      }))
+      .sort((a, b) => String(a.scheduled_start).localeCompare(String(b.scheduled_start)));
+    const offset = (query.page - 1) * query.limit;
+    const workConfig = await loadEmployeeWorkConfig(employee);
 
     return res.status(200).json({
       success: true,
       data: {
         from,
         to,
-        schedules,
+        schedules: schedules.slice(offset, offset + query.limit),
         pagination: paginationMeta(query.page, query.limit, schedules.length),
         work_config: {
-          employment_type: calendar.config.employmentType,
-          working_days: calendar.config.workingDays,
-          effective_shift: calendar.config.shift,
+          employment_type: workConfig.employmentType,
+          working_days: workConfig.workingDays,
+          effective_shift: workConfig.shift,
         },
       },
     });

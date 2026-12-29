@@ -1,13 +1,17 @@
 import crypto from "crypto";
+import type Stripe from "stripe";
 import type { PoolClient } from "pg";
+import { env } from "../../config/env";
 import { query, withTransaction } from "../../config/db";
 import { HrmEmployeeModel } from "../../models/hrm/employee.model";
 import {
   HrmPayrollModel,
   type PayrollItemRecord,
   type PayrollPayoutRecord,
+  type PayrollPayoutWithDetails,
   type PayrollPolicyRecord,
   type PayrollRunRecord,
+  type PayoutConfirmationTokenRecord,
 } from "../../models/hrm/payroll.model";
 import { HrmWorkforceModel } from "../../models/hrm/workforce.model";
 import type { HrmEmployeeRecord } from "../../types";
@@ -17,20 +21,36 @@ import type {
   CreatePayrollPolicyInput,
   CreatePayrollRunInput,
   CreatePayoutInput,
-  SettlePayoutInput,
 } from "../../validators/hrm.validator";
 import { AppError } from "../../utils/AppError";
 import { monthRange } from "../../utils/hrm-date";
 import { HrmAuditService } from "./audit.service";
-import { getPayoutProvider, listPayoutProviders } from "./payout-provider";
+import {
+  createPayoutStripeCheckoutSession,
+  expirePayoutStripeSession,
+  frontendBaseUrl,
+  isPayoutProviderCode,
+  listPayoutProviders,
+  resolveStripeSecretKey,
+  retrievePayoutStripeSession,
+  stripePayoutCancelUrl,
+  stripePayoutSuccessUrl,
+} from "./payout-provider";
 import {
   calculatePayrollItem,
   type PayrollAdjustmentSnapshot,
   type PayrollEmployeeSnapshot,
   type PayrollPolicyValues,
 } from "./payroll-calculator";
-import { isUniqueViolation, round2 } from "./helpers";
+import {
+  frontendUrl,
+  hashToken,
+  isUniqueViolation,
+  makePayoutToken,
+  round2,
+} from "./helpers";
 import { HrmNotificationService } from "./notification.service";
+import { sendHrmEmail } from "../mail.service";
 
 interface Actor {
   userId: string;
@@ -38,6 +58,13 @@ interface Actor {
   employeeId?: string | null;
   ipAddress?: string | null;
   userAgent?: string | null;
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
 }
 
 function actorAudit(actor: Actor) {
@@ -174,6 +201,7 @@ async function recalculateRunInTransaction(
       schedule_end_time: emp.schedule_end_time ?? null,
       schedule_break_minutes: emp.schedule_break_minutes ?? null,
       schedule_crosses_midnight: emp.schedule_crosses_midnight ?? null,
+      schedule_custom_enabled: emp.schedule_custom_enabled ?? false,
       work_location: null,
       present_address: null,
       termination_date: emp.termination_date,
@@ -328,23 +356,315 @@ async function getPayoutDetailOrThrow(id: string) {
 }
 
 async function notifyPayoutPaid(detail: Awaited<ReturnType<typeof getPayoutDetailOrThrow>>) {
+  const isEmployeeConfirmed =
+    detail.payout.payment_status === "employee_confirmed" || detail.payout.provider === "cash";
+  const periodLabel = `${MONTH_NAMES[detail.payout.period_month - 1]} ${detail.payout.period_year}`;
+  const amountLabel = `${detail.payout.currency} ${Number(detail.payout.amount).toFixed(2)}`;
+  const body = isEmployeeConfirmed
+    ? `Your cash salary payout of ${amountLabel} for ${periodLabel} has been recorded as confirmed by you. This is an employee confirmation, not a gateway-verified money transfer.`
+    : `Your salary payout of ${amountLabel} for ${periodLabel} has been verified and paid through Stripe.`;
   await HrmNotificationService.notifyUser({
     userId: detail.payout.employee_user_id,
     type: "hrm_payout_paid",
-    title: "Salary payout recorded",
-    body: `Your salary payout of ${detail.payout.currency} ${Number(detail.payout.amount).toFixed(2)} for ${MONTH_NAMES[detail.payout.period_month - 1]} ${detail.payout.period_year} has been marked as paid.`,
+    title: isEmployeeConfirmed
+      ? "Cash payout confirmation recorded"
+      : "Salary payout verified via Stripe",
+    body,
     link: "/employee/payslips",
     email: true,
-    emailSubject: "VESTRA salary payout completed",
+    emailSubject: isEmployeeConfirmed
+      ? "VESTRA cash payout confirmation recorded"
+      : "VESTRA salary payout completed via Stripe",
     emailLines: [
-      `Period: ${MONTH_NAMES[detail.payout.period_month - 1]} ${detail.payout.period_year}`,
-      `Amount: ${detail.payout.currency} ${Number(detail.payout.amount).toFixed(2)}`,
-      `Payment method: ${detail.payout.payment_method ?? "—"}`,
+      `Period: ${periodLabel}`,
+      `Amount: ${amountLabel}`,
+      `Payment method: ${isEmployeeConfirmed ? "Cash (employee-confirmed)" : "Stripe Checkout"}`,
       `Reference: ${detail.payout.provider_reference ?? "—"}`,
+      ...(isEmployeeConfirmed
+        ? ["This records your confirmation of cash receipt; it is not a gateway-verified transfer."]
+        : ["Payment was verified by Stripe through webhook/backend confirmation."]),
     ],
     emailActionUrl: "/employee/payslips",
     emailActionLabel: "View payslips",
   });
+}
+
+async function insertPayoutLedger(
+  client: PoolClient,
+  payout: PayrollPayoutRecord,
+  memo: string,
+  createdBy: string | null,
+): Promise<string> {
+  const entryGroup = crypto.randomUUID();
+  const amount = Number(payout.amount);
+  await HrmPayrollModel.insertLedgerEntries(client, [
+    {
+      entryGroup,
+      payoutId: payout.id,
+      account: "payroll_expense",
+      direction: "D",
+      amount,
+      currency: payout.currency,
+      memo,
+      createdBy,
+    },
+    {
+      entryGroup,
+      payoutId: payout.id,
+      account: "cash_bank",
+      direction: "C",
+      amount,
+      currency: payout.currency,
+      memo,
+      createdBy,
+    },
+  ]);
+  return entryGroup;
+}
+
+/**
+ * Mark a pending Stripe payout paid from verified Stripe data. Idempotent:
+ * repeated webhook deliveries or verify calls return changed=false after the
+ * first pending -> paid transition, and ledger entries are written exactly once.
+ */
+async function finalizeStripePayoutPaid(
+  payoutId: string,
+  input: {
+    sessionId?: string | null;
+    paymentIntentId?: string | null;
+    stripePaymentStatus?: string | null;
+    paidAt?: string | null;
+    actorUserId?: string | null;
+    actorEmail?: string | null;
+    source: string;
+  },
+): Promise<{ changed: boolean; status: string }> {
+  let changed = false;
+  let status = "pending";
+  await withTransaction(async (client) => {
+    const payout = await HrmPayrollModel.findPayoutForUpdate(client, payoutId);
+    if (!payout || payout.archived_at) {
+      status = "missing";
+      return;
+    }
+    if (payout.status === "paid") {
+      status = "paid";
+      return;
+    }
+    if (payout.status !== "pending") {
+      status = payout.status;
+      return;
+    }
+    const reference =
+      input.paymentIntentId ||
+      input.sessionId ||
+      payout.stripe_payment_intent_id ||
+      payout.stripe_checkout_session_id ||
+      payout.provider_reference ||
+      `stripe:${payout.id}`;
+    const updated = await HrmPayrollModel.recordPayoutPaid(client, payout.id, {
+      providerReference: reference,
+      transactionReference: reference,
+      paymentIntentId: input.paymentIntentId ?? payout.stripe_payment_intent_id ?? null,
+      stripePaymentStatus: input.stripePaymentStatus ?? "paid",
+      paymentMethod: "stripe",
+      paymentStatus: "paid",
+      note: [payout.note, "Verified by Stripe (webhook/backend session verification)."]
+        .filter(Boolean)
+        .join("\n"),
+      paidAt: input.paidAt ?? new Date().toISOString(),
+      approvedBy: input.actorUserId ?? null,
+      destinationMasked: null,
+    });
+    if (!updated) {
+      status = "pending";
+      return;
+    }
+    await HrmPayrollModel.markItemPaid(client, updated.payroll_item_id);
+    await HrmPayrollModel.tryMarkRunPaid(client, updated.payroll_run_id);
+    const ledgerGroup = await insertPayoutLedger(
+      client,
+      updated,
+      `Salary payout verified via Stripe Checkout — ${reference}`,
+      input.actorUserId ?? null,
+    );
+    await HrmAuditService.record(
+      {
+        actorUserId: input.actorUserId ?? null,
+        actorEmail: input.actorEmail ?? null,
+        action: "payroll_payout.stripe_paid",
+        entityType: "payroll_payout",
+        entityId: payout.id,
+        oldValues: { status: payout.status, payment_status: payout.payment_status },
+        newValues: {
+          status: updated.status,
+          payment_status: updated.payment_status,
+          provider_reference: updated.provider_reference,
+          transaction_reference: updated.transaction_reference,
+          stripe_checkout_session_id: updated.stripe_checkout_session_id,
+          stripe_payment_intent_id: updated.stripe_payment_intent_id,
+          stripe_payment_status: updated.stripe_payment_status,
+          paid_at: updated.paid_at,
+          ledger_group: ledgerGroup,
+        },
+        metadata: {
+          source: input.source,
+          gateway_verified: true,
+          provider: "stripe",
+        },
+      },
+      client,
+    );
+    changed = true;
+    status = "paid";
+  });
+  return { changed, status };
+}
+
+async function markStripePayoutInactive(
+  payoutId: string,
+  input: {
+    status: "failed" | "cancelled";
+    stripePaymentStatus?: string | null;
+    failureReason?: string | null;
+    note?: string | null;
+    source: string;
+  },
+): Promise<{ changed: boolean; status: string }> {
+  let changed = false;
+  let status: string = input.status;
+  await withTransaction(async (client) => {
+    const payout = await HrmPayrollModel.findPayoutForUpdate(client, payoutId);
+    if (!payout || payout.archived_at) {
+      status = "missing";
+      return;
+    }
+    if (payout.status !== "pending") {
+      status = payout.status;
+      return;
+    }
+    const updated = await HrmPayrollModel.failPayout(client, payout.id, {
+      status: input.status,
+      paymentStatus: input.status,
+      stripePaymentStatus: input.stripePaymentStatus ?? null,
+      failureReason: input.failureReason ?? null,
+      note: input.note ?? null,
+    });
+    if (!updated) {
+      status = "pending";
+      return;
+    }
+    await HrmAuditService.record(
+      {
+        actorUserId: null,
+        actorEmail: null,
+        action:
+          input.status === "failed"
+            ? "payroll_payout.stripe_failed"
+            : "payroll_payout.stripe_cancelled",
+        entityType: "payroll_payout",
+        entityId: payout.id,
+        oldValues: { status: payout.status, payment_status: payout.payment_status },
+        newValues: {
+          status: updated.status,
+          payment_status: updated.payment_status,
+          stripe_payment_status: updated.stripe_payment_status,
+          failure_reason: updated.failure_reason,
+        },
+        metadata: { source: input.source },
+      },
+      client,
+    );
+    changed = true;
+    status = input.status;
+  });
+  return { changed, status };
+}
+
+async function markPendingPayoutFailedAfterStripeError(
+  payout: PayrollPayoutRecord,
+  message: string,
+  actor: Actor,
+): Promise<void> {
+  await withTransaction(async (client) => {
+    const locked = await HrmPayrollModel.findPayoutForUpdate(client, payout.id);
+    if (!locked || locked.status !== "pending") return;
+    const updated = await HrmPayrollModel.failPayout(client, locked.id, {
+      status: "failed",
+      paymentStatus: "failed",
+      failureReason: message,
+      note: [locked.note, `Stripe Checkout Session creation failed: ${message}`]
+        .filter(Boolean)
+        .join("\n"),
+      actorUserId: actor.userId,
+    });
+    if (!updated) return;
+    await HrmAuditService.record(
+      {
+        ...actorAudit(actor),
+        action: "payroll_payout.failed",
+        entityType: "payroll_payout",
+        entityId: locked.id,
+        oldValues: { status: locked.status },
+        newValues: {
+          status: updated.status,
+          payment_status: updated.payment_status,
+          failure_reason: updated.failure_reason,
+        },
+        metadata: { provider: "stripe", stage: "checkout_session" },
+      },
+      client,
+    );
+  });
+}
+
+function payoutTokenUsability(
+  token: Pick<PayoutConfirmationTokenRecord, "revoked_at" | "used_at" | "cancelled_at" | "expires_at">,
+): "ok" | "revoked" | "used" | "cancelled" | "expired" {
+  if (token.revoked_at) return "revoked";
+  if (token.used_at) return "used";
+  if (token.cancelled_at) return "cancelled";
+  if (new Date(token.expires_at).getTime() <= Date.now()) return "expired";
+  return "ok";
+}
+
+function throwIfPayoutTokenUnusable(
+  token: Pick<PayoutConfirmationTokenRecord, "revoked_at" | "used_at" | "cancelled_at" | "expires_at">,
+): void {
+  const usability = payoutTokenUsability(token);
+  if (usability === "revoked") {
+    throw new AppError("This payout confirmation link has been revoked.", 410);
+  }
+  if (usability === "used") {
+    throw new AppError("This payout confirmation link has already been used.", 410);
+  }
+  if (usability === "cancelled") {
+    throw new AppError("This payout confirmation link has been cancelled.", 410);
+  }
+  if (usability === "expired") {
+    throw new AppError("This payout confirmation link has expired.", 410);
+  }
+}
+
+async function loadPendingCashPayoutForToken(
+  tokenRow: PayoutConfirmationTokenRecord,
+  userId: string,
+): Promise<PayrollPayoutWithDetails> {
+  if (tokenRow.user_id !== userId) {
+    throw new AppError("This payout confirmation link belongs to a different account.", 403);
+  }
+  throwIfPayoutTokenUnusable(tokenRow);
+  const detail = await HrmPayrollModel.findPayoutWithDetails(tokenRow.payout_id);
+  if (!detail || detail.archived_at) {
+    throw new AppError("Payout not found.", 404);
+  }
+  if (detail.provider !== "cash") {
+    throw new AppError("This link is not a cash payout confirmation link.", 400);
+  }
+  if (detail.status !== "pending" || detail.payment_status !== "pending") {
+    throw new AppError("This payout is no longer awaiting confirmation.", 409);
+  }
+  return detail;
 }
 
 export const HrmPayrollService = {
@@ -655,29 +975,48 @@ export const HrmPayrollService = {
       if (hasCompletedPayment) {
         // Cancel pending payouts only; paid payouts and ledger entries remain.
         const pendingPayouts = payouts.filter((p) => p.status === "pending");
+        const archiveReason = `Payroll run ${run.period_year}-${String(run.period_month).padStart(2, "0")} archived by admin`;
         for (const pending of pendingPayouts) {
-          const provider = getPayoutProvider(pending.provider);
-          try {
-            await provider.cancelPayout({
-              payoutId: pending.id,
-              reason: `Payroll run ${run.period_year}-${String(run.period_month).padStart(2, "0")} archived by admin`,
-            });
-          } catch (err) {
-            throw new AppError(
-              err instanceof Error
-                ? err.message
-                : "Pending payout could not be cancelled with the payment provider.",
-              409,
-            );
+          if (pending.provider === "stripe" && pending.stripe_checkout_session_id) {
+            try {
+              await expirePayoutStripeSession(pending.stripe_checkout_session_id);
+            } catch (err) {
+              let settledSession: Stripe.Checkout.Session | null = null;
+              try {
+                settledSession = await retrievePayoutStripeSession(
+                  pending.stripe_checkout_session_id,
+                );
+              } catch {
+                settledSession = null;
+              }
+              if (settledSession?.payment_status === "paid") {
+                throw new AppError(
+                  "A pending Stripe payout has already been paid. Refresh the payroll run before deleting it.",
+                  409,
+                );
+              }
+              if (settledSession?.status !== "expired") {
+                throw new AppError(
+                  err instanceof Error
+                    ? `Pending Stripe payout could not be cancelled: ${err.message}`
+                    : "Pending Stripe payout could not be cancelled.",
+                  409,
+                );
+              }
+            }
           }
-          await client.query(
-            `UPDATE payroll_payouts
-             SET status = 'cancelled', approved_by = $2,
-                 note = COALESCE(NULLIF(note, ''), 'Cancelled because payroll run was archived'),
-                 updated_at = NOW()
-             WHERE id = $1 AND status = 'pending'`,
-            [pending.id, actor.userId],
-          );
+          if (pending.provider === "cash") {
+            await HrmPayrollModel.revokePayoutTokens(client, pending.id);
+          }
+          await HrmPayrollModel.failPayout(client, pending.id, {
+            status: "cancelled",
+            paymentStatus: "cancelled",
+            stripePaymentStatus:
+              pending.provider === "stripe" ? "expired" : pending.stripe_payment_status,
+            failureReason: archiveReason,
+            note: "Cancelled because payroll run was archived",
+            actorUserId: actor.userId,
+          });
         }
         const archived = await HrmPayrollModel.archiveRun(client, id, actor.userId);
         await HrmAuditService.record(
@@ -873,6 +1212,8 @@ export const HrmPayrollService = {
     payroll_run_id?: string;
     employee_id?: string;
     status?: string;
+    provider?: string;
+    payment_status?: string;
     page: number;
     limit: number;
   }) {
@@ -880,6 +1221,8 @@ export const HrmPayrollService = {
       runId: filters.payroll_run_id,
       employeeId: filters.employee_id,
       status: filters.status,
+      provider: filters.provider,
+      paymentStatus: filters.payment_status,
       page: filters.page,
       limit: filters.limit,
     });
@@ -890,9 +1233,22 @@ export const HrmPayrollService = {
   },
 
   async createPayout(input: CreatePayoutInput, actor: Actor) {
+    if (!isPayoutProviderCode(input.provider)) {
+      throw new AppError("Unsupported payout provider. Use Stripe or Cash.", 400);
+    }
+    const providerCode = input.provider;
+    if (providerCode === "stripe" && !(await resolveStripeSecretKey())) {
+      throw new AppError(
+        "Stripe is not configured. Add a Stripe secret key in payment settings before using Stripe Checkout.",
+        400,
+      );
+    }
+
     let payoutId = "";
     let duplicate = false;
-    let autoSettled = false;
+    let cashToken: string | null = null;
+    let employeeEmail = "";
+    let employeeName = "";
     const idempotencyKey =
       input.idempotency_key?.trim() || `payout:${input.payroll_item_id}:${crypto.randomUUID()}`;
 
@@ -901,9 +1257,12 @@ export const HrmPayrollService = {
         PayrollItemRecord & {
           run_status: PayrollRunRecord["status"];
           run_archived_at: string | null;
+          period_month: number;
+          period_year: number;
         }
       >(
-        `SELECT pi.*, r.status AS run_status, r.archived_at AS run_archived_at
+        `SELECT pi.*, r.status AS run_status, r.archived_at AS run_archived_at,
+                r.period_month, r.period_year
          FROM payroll_items pi
          JOIN payroll_runs r ON r.id = pi.payroll_run_id
          WHERE pi.id = $1
@@ -916,7 +1275,10 @@ export const HrmPayrollService = {
         throw new AppError("Payroll run has been archived and cannot accept new payouts.", 409);
       }
 
-      const existingByKey = await HrmPayrollModel.findPayoutByIdempotencyKey(idempotencyKey, client);
+      const existingByKey = await HrmPayrollModel.findPayoutByIdempotencyKey(
+        idempotencyKey,
+        client,
+      );
       if (existingByKey) {
         if (existingByKey.payroll_item_id !== item.id) {
           throw new AppError("This idempotency key was already used for another payout.", 409);
@@ -952,40 +1314,24 @@ export const HrmPayrollService = {
         );
       }
 
-      const providerCode = input.provider ?? "manual";
-      let provider;
-      try {
-        provider = getPayoutProvider(providerCode);
-      } catch (err) {
-        throw new AppError(err instanceof Error ? err.message : "Unsupported payout provider.", 400);
-      }
-      if (!(await provider.isConfigured())) {
-        throw new AppError(
-          `${provider.displayName} is not configured. Configure it before creating this payout.`,
-          400,
-        );
-      }
-
-      let created;
-      try {
-        created = await provider.createPayout({
-          payoutId: "",
-          idempotencyKey,
-          amount,
-          currency: item.currency,
-          employeeName: item.employee_name,
-          destinationMasked: input.destination_masked ?? null,
-          destinationAccountId: input.stripe_account_id ?? null,
-          note: input.note ?? null,
-        });
-      } catch (err) {
-        throw new AppError(
-          err instanceof Error ? err.message : "Payout provider request failed.",
-          400,
-        );
+      const employeeRes = await client.query<{
+        user_id: string;
+        email: string;
+        full_name: string;
+      }>(
+        `SELECT u.id AS user_id, u.email, u.full_name
+         FROM employees e JOIN users u ON u.id = e.user_id
+         WHERE e.id = $1 LIMIT 1`,
+        [item.employee_id],
+      );
+      const employeeRow = employeeRes.rows[0];
+      employeeEmail = employeeRow?.email ?? "";
+      employeeName = item.employee_name || employeeRow?.full_name || "Employee";
+      if (providerCode === "cash" && !employeeEmail) {
+        throw new AppError("Employee has no email address for cash payout confirmation.", 400);
       }
 
-      let payout;
+      let payout: PayrollPayoutRecord;
       try {
         payout = await HrmPayrollModel.createPayout(client, {
           payrollItemId: item.id,
@@ -993,8 +1339,10 @@ export const HrmPayrollService = {
           employeeId: item.employee_id,
           amount,
           currency: item.currency,
-          provider: created.provider,
+          provider: providerCode,
           idempotencyKey,
+          paymentMethod: providerCode === "stripe" ? "stripe" : "cash",
+          paymentStatus: "pending",
           destinationMasked: input.destination_masked ?? null,
           note: input.note ?? null,
           requestedBy: actor.userId,
@@ -1007,50 +1355,28 @@ export const HrmPayrollService = {
       }
       payoutId = payout.id;
 
-      // Providers that return real confirmation immediately (e.g. Stripe transfer)
-      // mark the payout paid inside the same transaction with a provider reference.
-      if (created.status === "paid" && created.providerReference) {
-        const paid = await HrmPayrollModel.recordPayoutPaid(client, payout.id, {
-          providerReference: created.providerReference,
-          paymentMethod: created.paymentMethod ?? created.provider,
-          note: created.note ?? input.note ?? null,
-          paidAt: new Date().toISOString(),
-          approvedBy: actor.userId,
-          destinationMasked: input.destination_masked ?? null,
+      let tokenExpiresAt: string | null = null;
+      if (providerCode === "cash") {
+        if (!employeeRow?.user_id) {
+          throw new AppError("Employee account was not found for cash payout confirmation.", 404);
+        }
+        const tokenPack = makePayoutToken();
+        cashToken = tokenPack.token;
+        tokenExpiresAt = tokenPack.expiresAt;
+        await HrmPayrollModel.insertPayoutToken(client, {
+          payoutId: payout.id,
+          employeeId: item.employee_id,
+          userId: employeeRow.user_id,
+          email: employeeEmail,
+          tokenHash: tokenPack.hash,
+          expiresAt: tokenPack.expiresAt,
         });
-        if (!paid) throw new AppError("Payout provider confirmation could not be recorded.", 409);
-        await HrmPayrollModel.markItemPaid(client, payout.payroll_item_id);
-        await HrmPayrollModel.tryMarkRunPaid(client, payout.payroll_run_id);
-        const entryGroup = crypto.randomUUID();
-        await HrmPayrollModel.insertLedgerEntries(client, [
-          {
-            entryGroup,
-            payoutId: payout.id,
-            account: "payroll_expense",
-            direction: "D",
-            amount,
-            currency: payout.currency,
-            memo: `Salary payout confirmed by ${created.provider} — ${created.providerReference}`,
-            createdBy: actor.userId,
-          },
-          {
-            entryGroup,
-            payoutId: payout.id,
-            account: "cash_bank",
-            direction: "C",
-            amount,
-            currency: payout.currency,
-            memo: `Salary payout confirmed by ${created.provider} — ${created.providerReference}`,
-            createdBy: actor.userId,
-          },
-        ]);
-        autoSettled = true;
       }
 
       await HrmAuditService.record(
         {
           ...actorAudit(actor),
-          action: autoSettled ? "payroll_payout.settled" : "payroll_payout.created",
+          action: "payroll_payout.created",
           entityType: "payroll_payout",
           entityId: payout.id,
           newValues: {
@@ -1058,137 +1384,413 @@ export const HrmPayrollService = {
             amount: payout.amount,
             currency: payout.currency,
             provider: payout.provider,
-            status: autoSettled ? "paid" : payout.status,
-            provider_reference: created.providerReference ?? null,
+            status: payout.status,
+            payment_status: payout.payment_status,
+            ...(providerCode === "cash" ? { confirmation_expires_at: tokenExpiresAt } : {}),
           },
+          metadata:
+            providerCode === "cash"
+              ? {
+                  verification_method: "employee_confirmation",
+                  gateway_verified: false,
+                  confirmation_email: employeeEmail,
+                }
+              : { verification_method: "stripe_checkout", gateway_verified: true },
         },
         client,
       );
     });
 
-    const detail = await getPayoutDetailOrThrow(payoutId);
-    if (autoSettled) {
-      await notifyPayoutPaid(detail);
+    if (duplicate) {
+      return { ...(await getPayoutDetailOrThrow(payoutId)), duplicate: true };
     }
-    return { ...detail, duplicate };
-  },
 
-  async settlePayout(id: string, input: SettlePayoutInput, actor: Actor) {
+    if (providerCode === "cash") {
+      const detail = await getPayoutDetailOrThrow(payoutId);
+      const link = `/payouts/confirm?token=${encodeURIComponent(cashToken ?? "")}`;
+      const periodLabel = `${MONTH_NAMES[detail.payout.period_month - 1]} ${detail.payout.period_year}`;
+      const amountLabel = `${detail.payout.currency} ${Number(detail.payout.amount).toFixed(2)}`;
+      void sendHrmEmail({
+        to: employeeEmail,
+        fullName: employeeName,
+        subject: "VESTRA cash payout confirmation requested",
+        heading: "Confirm your cash payout",
+        lines: [
+          `A cash salary payout of ${amountLabel} for ${periodLabel} has been recorded for you.`,
+          "Open the secure link below, review the payout details, then choose Make Payment to confirm you received the cash or Cancel if you did not.",
+          "Confirming records your confirmation that cash was received. It is not a gateway-verified money transfer.",
+          `This single-use link expires in ${env.HRM_PAYOUT_TOKEN_TTL_HOURS} hours.`,
+        ],
+        actionUrl: frontendUrl(link),
+        actionLabel: "Review cash payout",
+        footerNote:
+          "If you were not expecting this payout, open the link and choose Cancel. Never share this link with anyone.",
+      }).catch((err) => {
+        console.error(
+          "Failed to send cash payout confirmation email:",
+          err instanceof Error ? err.message : "unknown error",
+        );
+      });
+      return { ...detail, duplicate: false };
+    }
+
+    // Stripe: create a real Checkout Session and only store its ID/URL here.
+    // Payment is not considered complete until Stripe confirms it via webhook
+    // or backend session verification.
+    const detailBefore = await getPayoutDetailOrThrow(payoutId);
+    let sessionResult;
+    try {
+      sessionResult = await createPayoutStripeCheckoutSession({
+        payoutId,
+        amount: Number(detailBefore.payout.amount),
+        currency: detailBefore.payout.currency,
+        productName: `Salary payout — ${MONTH_NAMES[detailBefore.payout.period_month - 1]} ${detailBefore.payout.period_year} — ${detailBefore.payout.employee_name}`,
+        successUrl: stripePayoutSuccessUrl(payoutId, frontendBaseUrl()),
+        cancelUrl: stripePayoutCancelUrl(payoutId, frontendBaseUrl()),
+        customerEmail: detailBefore.payout.employee_email || null,
+        idempotencyKey: `checkout:${idempotencyKey}`,
+        metadata: {
+          payroll_item_id: detailBefore.payout.payroll_item_id,
+          payroll_run_id: detailBefore.payout.payroll_run_id,
+          employee_id: detailBefore.payout.employee_id,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Stripe Checkout Session failed.";
+      await markPendingPayoutFailedAfterStripeError(detailBefore.payout, message, actor);
+      throw new AppError(`Stripe Checkout Session could not be created: ${message}`, 502);
+    }
+
     await withTransaction(async (client) => {
-      const payout = await HrmPayrollModel.findPayoutForUpdate(client, id);
-      if (!payout) throw new AppError("Payout not found.", 404);
-      if (payout.archived_at) {
-        throw new AppError("Payout has been archived and cannot be modified.", 409);
+      const attached = await HrmPayrollModel.attachStripeCheckoutSession(client, payoutId, {
+        sessionId: sessionResult.sessionId,
+        checkoutUrl: sessionResult.checkoutUrl,
+        paymentIntentId: sessionResult.paymentIntentId,
+        stripePaymentStatus: sessionResult.stripePaymentStatus,
+        paymentStatus: "pending",
+      });
+      if (!attached) {
+        throw new AppError("Stripe Checkout Session could not be attached to the payout.", 409);
       }
-      if (payout.status === "paid") {
-        throw new AppError("Payout has already been marked paid.", 409);
-      }
-      if (payout.status !== "pending") {
-        throw new AppError(`Payout cannot be settled while its status is '${payout.status}'.`, 409);
-      }
-
-      const provider = getPayoutProvider(payout.provider);
-      let settled;
-      try {
-        settled = await provider.settlePayout({
-          payoutId: payout.id,
-          amount: Number(payout.amount),
-          currency: payout.currency,
-          providerReference: input.provider_reference,
-          paymentMethod: input.payment_method,
-          paidAt: input.paid_at,
-          note: input.note ?? payout.note,
-        });
-      } catch (err) {
-        throw new AppError(err instanceof Error ? err.message : "Payout settlement failed.", 400);
-      }
-
-      let updated;
-      try {
-        updated = await HrmPayrollModel.recordPayoutPaid(client, payout.id, {
-          providerReference: settled.providerReference,
-          paymentMethod: settled.paymentMethod,
-          note: settled.note ?? input.note ?? null,
-          paidAt: settled.paidAt,
-          approvedBy: actor.userId,
-          destinationMasked: input.destination_masked ?? payout.destination_masked,
-        });
-      } catch (err) {
-        if (isUniqueViolation(err)) {
-          throw new AppError(
-            "That external payment reference has already been recorded for another payout.",
-            409,
-          );
-        }
-        throw err;
-      }
-      if (!updated) throw new AppError("Payout could not be settled.", 409);
-
-      await HrmPayrollModel.markItemPaid(client, payout.payroll_item_id);
-      await HrmPayrollModel.tryMarkRunPaid(client, payout.payroll_run_id);
-
-      const entryGroup = crypto.randomUUID();
-      const amount = Number(payout.amount);
-      await HrmPayrollModel.insertLedgerEntries(client, [
-        {
-          entryGroup,
-          payoutId: payout.id,
-          account: "payroll_expense",
-          direction: "D",
-          amount,
-          currency: payout.currency,
-          memo: `Salary payout settled — ${settled.providerReference}`,
-          createdBy: actor.userId,
-        },
-        {
-          entryGroup,
-          payoutId: payout.id,
-          account: "cash_bank",
-          direction: "C",
-          amount,
-          currency: payout.currency,
-          memo: `Salary payout settled — ${settled.providerReference}`,
-          createdBy: actor.userId,
-        },
-      ]);
-
       await HrmAuditService.record(
         {
           ...actorAudit(actor),
-          action: "payroll_payout.settled",
+          action: "payroll_payout.stripe_checkout_created",
           entityType: "payroll_payout",
-          entityId: payout.id,
-          oldValues: { status: payout.status },
+          entityId: payoutId,
           newValues: {
-            status: updated.status,
-            provider_reference: updated.provider_reference,
-            payment_method: updated.payment_method,
-            paid_at: updated.paid_at,
-            ledger_group: entryGroup,
+            stripe_checkout_session_id: sessionResult.sessionId,
+            stripe_payment_intent_id: sessionResult.paymentIntentId,
+            stripe_payment_status: sessionResult.stripePaymentStatus,
+            payment_status: "pending",
+            checkout_url_created: true,
           },
+          metadata: { provider: "stripe", gateway_verified: false },
         },
         client,
       );
     });
 
-    const detail = await getPayoutDetailOrThrow(id);
-    await notifyPayoutPaid(detail);
-    return detail;
+    return { ...(await getPayoutDetailOrThrow(payoutId)), duplicate: false };
+  },
+
+  /**
+   * Verify a Stripe Checkout Session directly with Stripe (never trusts the
+   * browser redirect/success URL) and sync the payout state.
+   */
+  async verifyStripePayout(id: string, actor?: Actor) {
+    const payout = await HrmPayrollModel.findPayoutById(id);
+    if (!payout || payout.archived_at) throw new AppError("Payout not found.", 404);
+    if (payout.provider !== "stripe") {
+      throw new AppError("Only Stripe payouts can be verified with Stripe.", 400);
+    }
+    if (payout.status === "paid") {
+      return getPayoutDetailOrThrow(id);
+    }
+    if (!payout.stripe_checkout_session_id) {
+      throw new AppError("No Stripe Checkout Session is attached to this payout.", 400);
+    }
+
+    let session: Stripe.Checkout.Session;
+    try {
+      session = await retrievePayoutStripeSession(payout.stripe_checkout_session_id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "unknown error";
+      throw new AppError(`Failed to retrieve Stripe Checkout Session: ${message}`, 502);
+    }
+    const belongsToPayout =
+      session.id === payout.stripe_checkout_session_id &&
+      (session.metadata?.payout_id === payout.id || session.client_reference_id === payout.id);
+    if (!belongsToPayout) {
+      throw new AppError("Stripe Checkout Session does not belong to this payout.", 400);
+    }
+    const paymentIntentId =
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.payment_intent?.id ?? null;
+
+    if (session.payment_status === "paid") {
+      const result = await finalizeStripePayoutPaid(payout.id, {
+        sessionId: session.id,
+        paymentIntentId,
+        stripePaymentStatus: session.payment_status,
+        paidAt: new Date().toISOString(),
+        actorUserId: actor?.userId ?? null,
+        actorEmail: actor?.email ?? null,
+        source: "backend_verify",
+      });
+      if (result.changed) {
+        const detail = await getPayoutDetailOrThrow(payout.id);
+        await notifyPayoutPaid(detail);
+      }
+    } else if (session.status === "expired") {
+      await markStripePayoutInactive(payout.id, {
+        status: "cancelled",
+        stripePaymentStatus: session.payment_status || "expired",
+        failureReason: "Stripe Checkout Session expired.",
+        note: "Stripe Checkout Session expired before payment completed.",
+        source: "backend_verify",
+      });
+    } else {
+      await withTransaction(async (client) => {
+        await HrmPayrollModel.updateStripePayoutStatus(client, payout.id, {
+          sessionId: session.id,
+          paymentIntentId,
+          stripePaymentStatus: session.payment_status ?? null,
+          paymentStatus: "pending",
+        });
+      });
+    }
+    return getPayoutDetailOrThrow(payout.id);
+  },
+
+  /**
+   * Handle Stripe webhook events related to HRM payroll payouts. Returns true
+   * when the event belonged to a payout and was handled (or intentionally
+   * ignored) so the storefront payment handler can skip it.
+   */
+  async handleStripeEvent(event: Stripe.Event): Promise<boolean> {
+    let payout: PayrollPayoutRecord | null = null;
+    if (event.type.startsWith("checkout.session.")) {
+      const session = event.data.object as Stripe.Checkout.Session;
+      if (session.id) {
+        payout = await HrmPayrollModel.findPayoutBySessionId(session.id);
+      }
+      const payoutId = session.metadata?.payout_id || session.client_reference_id;
+      if (!payout && isUuid(payoutId)) {
+        const found = await HrmPayrollModel.findPayoutById(payoutId);
+        if (found?.provider === "stripe") payout = found;
+      }
+    } else if (event.type.startsWith("payment_intent.")) {
+      const intent = event.data.object as Stripe.PaymentIntent;
+      const payoutId = intent.metadata?.payout_id;
+      if (isUuid(payoutId)) {
+        const found = await HrmPayrollModel.findPayoutById(payoutId);
+        if (found?.provider === "stripe") payout = found;
+      }
+      if (!payout && intent.id) {
+        const found = await HrmPayrollModel.findPayoutByPaymentIntentId(intent.id);
+        if (found?.provider === "stripe") payout = found;
+      }
+    } else {
+      return false;
+    }
+    if (!payout) return false;
+
+    switch (event.type) {
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded": {
+        const session = event.data.object as Stripe.Checkout.Session;
+        const paymentIntentId =
+          typeof session.payment_intent === "string"
+            ? session.payment_intent
+            : session.payment_intent?.id ?? null;
+        const isPaid =
+          session.payment_status === "paid" ||
+          event.type === "checkout.session.async_payment_succeeded";
+        if (isPaid) {
+          const result = await finalizeStripePayoutPaid(payout.id, {
+            sessionId: session.id,
+            paymentIntentId,
+            stripePaymentStatus: session.payment_status ?? "paid",
+            actorEmail: "stripe-webhook",
+            source: "stripe_webhook",
+          });
+          if (result.changed) {
+            try {
+              const detail = await getPayoutDetailOrThrow(payout.id);
+              await notifyPayoutPaid(detail);
+            } catch (err) {
+              console.error("Failed to notify employee about paid payout:", err);
+            }
+          }
+        } else {
+          await withTransaction(async (client) => {
+            await HrmPayrollModel.updateStripePayoutStatus(client, payout.id, {
+              sessionId: session.id,
+              paymentIntentId,
+              stripePaymentStatus: session.payment_status ?? "unpaid",
+              paymentStatus: "pending",
+            });
+          });
+        }
+        return true;
+      }
+      case "checkout.session.async_payment_failed": {
+        const session = event.data.object as Stripe.Checkout.Session;
+        await markStripePayoutInactive(payout.id, {
+          status: "failed",
+          stripePaymentStatus: session.payment_status ?? "failed",
+          failureReason: "Stripe asynchronous payment failed.",
+          note: "Stripe reported the Checkout payment as failed.",
+          source: "stripe_webhook",
+        });
+        return true;
+      }
+      case "checkout.session.expired": {
+        const session = event.data.object as Stripe.Checkout.Session;
+        await markStripePayoutInactive(payout.id, {
+          status: "cancelled",
+          stripePaymentStatus: session.payment_status || "expired",
+          failureReason: "Stripe Checkout Session expired.",
+          note: "Stripe Checkout Session expired before payment completed.",
+          source: "stripe_webhook",
+        });
+        return true;
+      }
+      case "payment_intent.succeeded": {
+        const intent = event.data.object as Stripe.PaymentIntent;
+        const result = await finalizeStripePayoutPaid(payout.id, {
+          paymentIntentId: intent.id,
+          stripePaymentStatus: "paid",
+          actorEmail: "stripe-webhook",
+          source: "stripe_webhook",
+        });
+        if (result.changed) {
+          try {
+            const detail = await getPayoutDetailOrThrow(payout.id);
+            await notifyPayoutPaid(detail);
+          } catch (err) {
+            console.error("Failed to notify employee about paid payout:", err);
+          }
+        }
+        return true;
+      }
+      case "payment_intent.payment_failed": {
+        const intent = event.data.object as Stripe.PaymentIntent;
+        await markStripePayoutInactive(payout.id, {
+          status: "failed",
+          stripePaymentStatus: "failed",
+          failureReason: intent.last_payment_error?.message ?? "Stripe payment failed.",
+          note: "Stripe reported the payment as failed.",
+          source: "stripe_webhook",
+        });
+        return true;
+      }
+      case "payment_intent.canceled": {
+        await markStripePayoutInactive(payout.id, {
+          status: "cancelled",
+          stripePaymentStatus: "canceled",
+          failureReason: "Stripe PaymentIntent was cancelled.",
+          note: "Stripe PaymentIntent was cancelled.",
+          source: "stripe_webhook",
+        });
+        return true;
+      }
+      default:
+        return true;
+    }
   },
 
   async cancelPayout(id: string, note: string | undefined, actor: Actor) {
+    const pre = await HrmPayrollModel.findPayoutById(id);
+    if (!pre || pre.archived_at) throw new AppError("Payout not found.", 404);
+    if (pre.status === "paid") {
+      throw new AppError("Paid payouts cannot be cancelled.", 409);
+    }
+    if (pre.status !== "pending") {
+      throw new AppError("Only pending payouts can be cancelled.", 409);
+    }
+
+    if (pre.provider === "stripe" && pre.stripe_checkout_session_id) {
+      let session: Stripe.Checkout.Session | null = null;
+      try {
+        session = await expirePayoutStripeSession(pre.stripe_checkout_session_id);
+      } catch (err) {
+        try {
+          session = await retrievePayoutStripeSession(pre.stripe_checkout_session_id);
+        } catch {
+          session = null;
+        }
+        if (session?.payment_status === "paid") {
+          const result = await finalizeStripePayoutPaid(pre.id, {
+            sessionId: pre.stripe_checkout_session_id,
+            paymentIntentId:
+              typeof session.payment_intent === "string"
+                ? session.payment_intent
+                : session.payment_intent?.id ?? null,
+            stripePaymentStatus: session.payment_status,
+            actorUserId: actor.userId,
+            actorEmail: actor.email,
+            source: "cancel_preflight",
+          });
+          if (result.changed) {
+            const detail = await getPayoutDetailOrThrow(pre.id);
+            await notifyPayoutPaid(detail);
+          }
+          throw new AppError(
+            "Stripe payment has already completed; the payout was marked paid and cannot be cancelled.",
+            409,
+          );
+        }
+        if (session?.status !== "expired") {
+          throw new AppError(
+            err instanceof Error
+              ? `Unable to expire Stripe Checkout Session: ${err.message}`
+              : "Unable to expire Stripe Checkout Session.",
+            502,
+          );
+        }
+      }
+      if (session?.payment_status === "paid") {
+        const result = await finalizeStripePayoutPaid(pre.id, {
+          sessionId: pre.stripe_checkout_session_id,
+          paymentIntentId:
+            typeof session.payment_intent === "string"
+              ? session.payment_intent
+              : session.payment_intent?.id ?? null,
+          stripePaymentStatus: session.payment_status,
+          actorUserId: actor.userId,
+          actorEmail: actor.email,
+          source: "cancel_preflight",
+        });
+        if (result.changed) {
+          const detail = await getPayoutDetailOrThrow(pre.id);
+          await notifyPayoutPaid(detail);
+        }
+        throw new AppError(
+          "Stripe payment has already completed; the payout was marked paid and cannot be cancelled.",
+          409,
+        );
+      }
+    }
+
     await withTransaction(async (client) => {
       const payout = await HrmPayrollModel.findPayoutForUpdate(client, id);
-      if (!payout) throw new AppError("Payout not found.", 404);
-      if (payout.archived_at) {
-        throw new AppError("Payout has been archived and cannot be modified.", 409);
+      if (!payout || payout.archived_at) throw new AppError("Payout not found.", 404);
+      if (payout.status === "paid") {
+        throw new AppError("Paid payouts cannot be cancelled.", 409);
       }
       if (payout.status !== "pending") {
         throw new AppError("Only pending payouts can be cancelled.", 409);
       }
-      const provider = getPayoutProvider(payout.provider);
-      await provider.cancelPayout({ payoutId: payout.id, reason: note ?? null });
-      const cancelled = await HrmPayrollModel.cancelPayout(client, payout.id, actor.userId, note ?? null);
+      await HrmPayrollModel.revokePayoutTokens(client, payout.id);
+      const cancelled = await HrmPayrollModel.cancelPayout(
+        client,
+        payout.id,
+        actor.userId,
+        note?.trim() || null,
+      );
       if (!cancelled) throw new AppError("Payout could not be cancelled.", 409);
       await HrmAuditService.record(
         {
@@ -1196,8 +1798,14 @@ export const HrmPayrollService = {
           action: "payroll_payout.cancelled",
           entityType: "payroll_payout",
           entityId: payout.id,
-          oldValues: { status: payout.status },
-          newValues: { status: cancelled.status, note: note ?? null },
+          oldValues: { status: payout.status, payment_status: payout.payment_status },
+          newValues: {
+            status: cancelled.status,
+            payment_status: cancelled.payment_status,
+            note: cancelled.note,
+            cancelled_at: cancelled.cancelled_at,
+          },
+          metadata: { provider: payout.provider },
         },
         client,
       );
@@ -1207,13 +1815,81 @@ export const HrmPayrollService = {
 
   /**
    * Admin-only removal of an individual payout.
-   * - Paid payout / existing ledger entries: preserve the transaction and
-   *   ledger as an audit trail by archiving the payout so it disappears from
-   *   active payout lists/totals and never triggers another payment.
-   * - Pending / failed / cancelled payout with no ledger: cancel any pending
-   *   provider instruction, then hard-delete the payout record safely.
+   * - Paid payout / ledger entries: archive it so the completed payment remains
+   *   available for audit while disappearing from active lists.
+   * - Pending stripe payout: expire its Checkout Session first (if payment
+   *   already completed, mark it paid and refuse deletion).
+   * - Pending cash payout: revoke confirmation tokens.
+   * - Non-completed payout with no ledger: hard-delete safely.
    */
   async deletePayout(id: string, actor: Actor) {
+    const pre = await HrmPayrollModel.findPayoutById(id);
+    if (!pre) throw new AppError("Payout not found.", 404);
+    if (pre.archived_at) {
+      throw new AppError("Payout has already been deleted/archived.", 409);
+    }
+    if (pre.status === "pending" && pre.provider === "stripe" && pre.stripe_checkout_session_id) {
+      let session: Stripe.Checkout.Session | null = null;
+      try {
+        session = await expirePayoutStripeSession(pre.stripe_checkout_session_id);
+      } catch (err) {
+        try {
+          session = await retrievePayoutStripeSession(pre.stripe_checkout_session_id);
+        } catch {
+          session = null;
+        }
+        if (session?.payment_status === "paid") {
+          const result = await finalizeStripePayoutPaid(pre.id, {
+            sessionId: pre.stripe_checkout_session_id,
+            paymentIntentId:
+              typeof session.payment_intent === "string"
+                ? session.payment_intent
+                : session.payment_intent?.id ?? null,
+            stripePaymentStatus: session.payment_status,
+            actorUserId: actor.userId,
+            actorEmail: actor.email,
+            source: "delete_preflight",
+          });
+          if (result.changed) {
+            const detail = await getPayoutDetailOrThrow(pre.id);
+            await notifyPayoutPaid(detail);
+          }
+          throw new AppError(
+            "Stripe payment has already completed; the payout was marked paid and preserved for audit.",
+            409,
+          );
+        }
+        if (session?.status !== "expired") {
+          throw new AppError(
+            err instanceof Error
+              ? `Unable to expire Stripe Checkout Session: ${err.message}`
+              : "Unable to expire Stripe Checkout Session.",
+            409,
+          );
+        }
+      }
+      if (session?.payment_status === "paid") {
+        const result = await finalizeStripePayoutPaid(pre.id, {
+          sessionId: pre.stripe_checkout_session_id,
+          paymentIntentId:
+            typeof session.payment_intent === "string"
+              ? session.payment_intent
+              : session.payment_intent?.id ?? null,
+          stripePaymentStatus: session.payment_status,
+          actorUserId: actor.userId,
+          actorEmail: actor.email,
+          source: "delete_preflight",
+        });
+        if (result.changed) {
+          const detail = await getPayoutDetailOrThrow(pre.id);
+          await notifyPayoutPaid(detail);
+        }
+        throw new AppError(
+          "Stripe payment has already completed; the payout was marked paid and preserved for audit.",
+          409,
+        );
+      }
+    }
     return withTransaction(async (client) => {
       const payout = await HrmPayrollModel.findPayoutForUpdate(client, id);
       if (!payout) throw new AppError("Payout not found.", 404);
@@ -1257,16 +1933,8 @@ export const HrmPayrollService = {
       }
 
       if (payout.status === "pending") {
-        const provider = getPayoutProvider(payout.provider);
-        try {
-          await provider.cancelPayout({ payoutId: payout.id, reason: "Deleted by administrator" });
-        } catch (err) {
-          throw new AppError(
-            err instanceof Error
-              ? err.message
-              : "Pending payout could not be cancelled with the payment provider.",
-            409,
-          );
+        if (payout.provider === "cash") {
+          await HrmPayrollModel.revokePayoutTokens(client, payout.id);
         }
       }
 
@@ -1292,6 +1960,181 @@ export const HrmPayrollService = {
       );
       return { id, mode: "deleted" as const };
     });
+  },
+
+  /* --------------------- Cash payout confirmation links ------------------ */
+
+  async previewPayoutToken(token: string, userId: string) {
+    const tokenRow = await HrmPayrollModel.findPayoutTokenByHash(hashToken(token));
+    if (!tokenRow) throw new AppError("This payout confirmation link is invalid.", 404);
+    const detail = await loadPendingCashPayoutForToken(tokenRow, userId);
+    return {
+      payout: {
+        id: detail.id,
+        amount: detail.amount,
+        currency: detail.currency,
+        provider: detail.provider,
+        status: detail.status,
+        payment_status: detail.payment_status,
+        payment_method: detail.payment_method,
+        employee_name: detail.employee_name,
+        employee_email: detail.employee_email,
+        period_month: detail.period_month,
+        period_year: detail.period_year,
+        payroll_item_net_pay: detail.payroll_item_net_pay,
+        provider_reference: detail.provider_reference,
+        transaction_reference: detail.transaction_reference,
+        note: detail.note,
+        created_at: detail.created_at,
+        paid_at: detail.paid_at,
+        confirmed_at: detail.confirmed_at,
+        cancelled_at: detail.cancelled_at,
+      },
+      expires_at: tokenRow.expires_at,
+      token_context: {
+        recipient_email: tokenRow.email,
+        expires_at: tokenRow.expires_at,
+        can_confirm: true,
+        can_cancel: true,
+      },
+      notice:
+        "Confirming records that you received this cash payout. This is an employee confirmation, not a gateway-verified money transfer.",
+    };
+  },
+
+  async confirmPayoutToken(token: string, actor: Actor) {
+    const tokenHash = hashToken(token);
+    let payoutId = "";
+    await withTransaction(async (client) => {
+      const tokenRow = await HrmPayrollModel.findPayoutTokenForUpdate(client, tokenHash);
+      if (!tokenRow) throw new AppError("This payout confirmation link is invalid.", 404);
+      if (tokenRow.user_id !== actor.userId) {
+        throw new AppError("This payout confirmation link belongs to a different account.", 403);
+      }
+      throwIfPayoutTokenUnusable(tokenRow);
+      const payout = await HrmPayrollModel.findPayoutForUpdate(client, tokenRow.payout_id);
+      if (!payout || payout.archived_at) throw new AppError("Payout not found.", 404);
+      if (payout.provider !== "cash") {
+        throw new AppError("This link is not a cash payout confirmation link.", 400);
+      }
+      if (payout.status !== "pending" || payout.payment_status !== "pending") {
+        throw new AppError("This payout is no longer awaiting confirmation.", 409);
+      }
+      const usedToken = await HrmPayrollModel.markPayoutTokenConfirmed(client, tokenRow.id);
+      if (!usedToken) {
+        throw new AppError(
+          "This payout confirmation link has already been used or is no longer valid.",
+          410,
+        );
+      }
+      const now = new Date().toISOString();
+      const reference = `cash-confirmed:${payout.id}`;
+      const updated = await HrmPayrollModel.recordPayoutPaid(client, payout.id, {
+        providerReference: reference,
+        transactionReference: reference,
+        paymentMethod: "cash",
+        paymentStatus: "employee_confirmed",
+        note: [
+          payout.note,
+          "Employee confirmed cash receipt via secure confirmation link. Employee-confirmed cash payout — not gateway-verified.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        paidAt: now,
+        confirmedAt: now,
+        confirmedByUserId: actor.userId,
+        destinationMasked: payout.destination_masked,
+      });
+      if (!updated) throw new AppError("Payout could not be confirmed.", 409);
+      await HrmPayrollModel.markItemPaid(client, updated.payroll_item_id);
+      await HrmPayrollModel.tryMarkRunPaid(client, updated.payroll_run_id);
+      const ledgerGroup = await insertPayoutLedger(
+        client,
+        updated,
+        "Cash payout confirmed by employee (employee confirmation — not gateway-verified)",
+        actor.userId,
+      );
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "payroll_payout.cash_confirmed",
+          entityType: "payroll_payout",
+          entityId: payout.id,
+          oldValues: { status: payout.status, payment_status: payout.payment_status },
+          newValues: {
+            status: updated.status,
+            payment_status: updated.payment_status,
+            provider_reference: updated.provider_reference,
+            confirmed_at: updated.confirmed_at,
+            confirmed_by_user_id: updated.confirmed_by_user_id,
+            paid_at: updated.paid_at,
+            ledger_group: ledgerGroup,
+          },
+          metadata: {
+            provider: "cash",
+            verification_method: "employee_confirmation",
+            gateway_verified: false,
+            note: "Employee confirmed receipt of cash; the system did not execute or verify a money transfer.",
+          },
+        },
+        client,
+      );
+      payoutId = payout.id;
+    });
+    return getPayoutDetailOrThrow(payoutId);
+  },
+
+  async cancelPayoutToken(token: string, actor: Actor) {
+    const tokenHash = hashToken(token);
+    let payoutId = "";
+    await withTransaction(async (client) => {
+      const tokenRow = await HrmPayrollModel.findPayoutTokenForUpdate(client, tokenHash);
+      if (!tokenRow) throw new AppError("This payout confirmation link is invalid.", 404);
+      if (tokenRow.user_id !== actor.userId) {
+        throw new AppError("This payout confirmation link belongs to a different account.", 403);
+      }
+      throwIfPayoutTokenUnusable(tokenRow);
+      const payout = await HrmPayrollModel.findPayoutForUpdate(client, tokenRow.payout_id);
+      if (!payout || payout.archived_at) throw new AppError("Payout not found.", 404);
+      if (payout.provider !== "cash") {
+        throw new AppError("This link is not a cash payout confirmation link.", 400);
+      }
+      if (payout.status !== "pending" || payout.payment_status !== "pending") {
+        throw new AppError("This payout is no longer awaiting confirmation.", 409);
+      }
+      const cancelledToken = await HrmPayrollModel.markPayoutTokenCancelled(client, tokenRow.id);
+      if (!cancelledToken) {
+        throw new AppError("This payout confirmation link is no longer valid.", 410);
+      }
+      const cancelled = await HrmPayrollModel.cancelPayout(
+        client,
+        payout.id,
+        actor.userId,
+        [payout.note, "Cancelled by employee via confirmation link. No payment was made."]
+          .filter(Boolean)
+          .join("\n"),
+      );
+      if (!cancelled) throw new AppError("Payout could not be cancelled.", 409);
+      await HrmAuditService.record(
+        {
+          ...actorAudit(actor),
+          action: "payroll_payout.cash_cancelled",
+          entityType: "payroll_payout",
+          entityId: payout.id,
+          oldValues: { status: payout.status, payment_status: payout.payment_status },
+          newValues: {
+            status: cancelled.status,
+            payment_status: cancelled.payment_status,
+            cancelled_at: cancelled.cancelled_at,
+            note: cancelled.note,
+          },
+          metadata: { provider: "cash", cancelled_by: "employee" },
+        },
+        client,
+      );
+      payoutId = payout.id;
+    });
+    return getPayoutDetailOrThrow(payoutId);
   },
 
   /* --------------------------- Employee payslips ------------------------- */

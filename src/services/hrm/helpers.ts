@@ -47,6 +47,14 @@ export function hashToken(token: string): string {
   return crypto.createHash("sha256").update(token.trim()).digest("hex");
 }
 
+/** Single-use expiring token for Cash payout employee confirmation links. */
+export function makePayoutToken(): { token: string; hash: string; expiresAt: string } {
+  const token = crypto.randomBytes(32).toString("hex");
+  const hash = hashToken(token);
+  const expiresAt = new Date(Date.now() + env.HRM_PAYOUT_TOKEN_TTL_HOURS * 60 * 60 * 1000).toISOString();
+  return { token, hash, expiresAt };
+}
+
 export function dateKey(value: unknown): string {
   if (typeof value === "string") return value.slice(0, 10);
   if (value instanceof Date) return value.toISOString().slice(0, 10);

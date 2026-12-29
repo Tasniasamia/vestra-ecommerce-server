@@ -10,6 +10,7 @@ export interface StripeCheckoutSessionParams {
   clientRef: string;
   customerEmail?: string;
   metadata?: Record<string, string>;
+  idempotencyKey?: string;
 }
 
 function newStripeClient(secretKey: string): Stripe {
@@ -21,26 +22,29 @@ export async function createStripeCheckoutSession(
   params: StripeCheckoutSessionParams,
 ): Promise<Stripe.Checkout.Session> {
   const stripe = newStripeClient(secretKey);
-  return stripe.checkout.sessions.create({
-    mode: "payment",
-    line_items: [
-      {
-        price_data: {
-          currency: params.currency.toLowerCase(),
-          product_data: { name: params.productName },
-          unit_amount: Math.round(params.amount * 100),
+  return stripe.checkout.sessions.create(
+    {
+      mode: "payment",
+      line_items: [
+        {
+          price_data: {
+            currency: params.currency.toLowerCase(),
+            product_data: { name: params.productName },
+            unit_amount: Math.round(params.amount * 100),
+          },
+          quantity: 1,
         },
-        quantity: 1,
-      },
-    ],
-    success_url: params.successUrl,
-    cancel_url: params.cancelUrl,
-    client_reference_id: params.clientRef,
-    ...(params.customerEmail ? { customer_email: params.customerEmail } : {}),
-    ...(params.metadata
-      ? { metadata: params.metadata, payment_intent_data: { metadata: params.metadata } }
-      : {}),
-  });
+      ],
+      success_url: params.successUrl,
+      cancel_url: params.cancelUrl,
+      client_reference_id: params.clientRef,
+      ...(params.customerEmail ? { customer_email: params.customerEmail } : {}),
+      ...(params.metadata
+        ? { metadata: params.metadata, payment_intent_data: { metadata: params.metadata } }
+        : {}),
+    },
+    params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : undefined,
+  );
 }
 
 export async function retrieveStripeCheckoutSession(
@@ -49,6 +53,14 @@ export async function retrieveStripeCheckoutSession(
 ): Promise<Stripe.Checkout.Session> {
   const stripe = newStripeClient(secretKey);
   return stripe.checkout.sessions.retrieve(sessionId);
+}
+
+export async function expireStripeCheckoutSession(
+  secretKey: string,
+  sessionId: string,
+): Promise<Stripe.Checkout.Session> {
+  const stripe = newStripeClient(secretKey);
+  return stripe.checkout.sessions.expire(sessionId);
 }
 
 export function constructStripeEvent(

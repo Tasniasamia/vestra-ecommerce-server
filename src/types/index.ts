@@ -22,7 +22,8 @@ export type PermissionModule =
   | "hrm_payroll"
   | "hrm_payments"
   | "hrm_performance"
-  | "hrm_activity";
+  | "hrm_activity"
+  | "salesman";
 
 export type PermissionAction = "view" | "create" | "update" | "delete";
 
@@ -43,9 +44,14 @@ export interface HrmEmployeeRecord {
   schedule_end_time: string | null;
   schedule_break_minutes: number | null;
   schedule_crosses_midnight: boolean | null;
+  schedule_custom_enabled?: boolean;
   work_location: string | null;
   present_address: string | null;
   termination_date: string | null;
+  is_salesman?: boolean;
+  salesman_referral_code?: string | null;
+  salesman_assigned_at?: string | null;
+  salesman_assigned_by?: string | null;
   created_by: string | null;
   updated_by: string | null;
   created_at: string;

@@ -20,6 +20,7 @@ import {
 } from "../../models/site-settings.model";
 import { AppError } from "../../utils/AppError";
 import { decryptCredentials } from "../../utils/secret-crypto";
+import { HrmPayrollService } from "../hrm/payroll.service";
 import {
   initiateSSLCommerz,
   querySSLCommerzByTranId,
@@ -144,10 +145,12 @@ async function loadCredentials(
 
 function resolveStripeConfig(creds: CredMap, settings: SiteSettingsRecord | null) {
   const secretKey =
+    (process.env.STRIPE_SECRET_KEY ?? "").trim() ||
     pick(creds, ["stripe_secret_key", "secret_key", "secretKey"]) ||
     settings?.stripe_secret_key ||
     "";
   const webhookSecret =
+    (process.env.STRIPE_WEBHOOK_SECRET ?? "").trim() ||
     pick(creds, ["stripe_webhook_secret", "webhook_secret", "webhookSecret"]) ||
     settings?.stripe_webhook_secret ||
     "";
@@ -816,6 +819,12 @@ export const PaymentService = {
       } catch {
         throw new AppError("Invalid Stripe webhook payload.", 400);
       }
+    }
+
+    // HRM payroll payouts (Stripe Checkout) share this verified webhook endpoint.
+    // Payout events are identified and fully handled before storefront logic.
+    if (await HrmPayrollService.handleStripeEvent(event)) {
+      return;
     }
 
     switch (event.type) {

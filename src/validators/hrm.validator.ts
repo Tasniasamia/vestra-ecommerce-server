@@ -59,6 +59,7 @@ export const PERMISSION_MODULE_KEYS = [
   "hrm_payments",
   "hrm_performance",
   "hrm_activity",
+  "salesman",
 ] as const;
 
 export const permissionModuleSchema = z.enum(PERMISSION_MODULE_KEYS);
@@ -128,6 +129,7 @@ export const createEmployeeBodySchema = z
     schedule_end_time: timeSchema.nullable().optional(),
     schedule_break_minutes: z.coerce.number().int().min(0).max(720).nullable().optional(),
     schedule_crosses_midnight: z.boolean().nullable().optional(),
+    schedule_custom_enabled: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     if (!data.user_id) {
@@ -172,6 +174,7 @@ export const updateEmployeeBodySchema = z.object({
   schedule_end_time: timeSchema.nullable().optional(),
   schedule_break_minutes: z.coerce.number().int().min(0).max(720).nullable().optional(),
   schedule_crosses_midnight: z.boolean().nullable().optional(),
+  schedule_custom_enabled: z.boolean().optional(),
 });
 
 export const salaryRevisionBodySchema = z.object({
@@ -251,18 +254,19 @@ export const updateShiftBodySchema = shiftBaseSchema.partial().superRefine(valid
 
 export const createScheduleBodySchema = z.object({
   employee_id: uuidSchema,
-  shift_id: uuidSchema,
+  // Optional for employees whose schedule comes from enabled custom times.
+  shift_id: uuidSchema.nullable().optional(),
   work_date: dateOnlySchema,
 });
 
 export const bulkScheduleBodySchema = z.object({
   employee_ids: z.array(uuidSchema).min(1).max(100),
-  shift_id: uuidSchema,
+  shift_id: uuidSchema.nullable().optional(),
   work_dates: z.array(dateOnlySchema).min(1).max(92),
 });
 
 export const updateScheduleBodySchema = z.object({
-  shift_id: uuidSchema.optional(),
+  shift_id: uuidSchema.nullable().optional(),
   work_date: dateOnlySchema.optional(),
 });
 
@@ -549,35 +553,12 @@ export const createPayrollAdjustmentBodySchema = z.object({
 
 export const payoutIdParamSchema = idParamSchema;
 
-export const createPayoutBodySchema = z
-  .object({
-    payroll_item_id: uuidSchema,
-    provider: z.enum(["manual", "stripe"]).optional(),
-    destination_masked: z.string().trim().max(100).optional(),
-    stripe_account_id: z
-      .string()
-      .trim()
-      .regex(/^acct_[A-Za-z0-9]+$/, "Stripe connected account id must start with acct_")
-      .optional(),
-    note: z.string().trim().max(500).optional(),
-    idempotency_key: z.string().trim().min(3).max(120).optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.provider === "stripe" && !data.stripe_account_id) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["stripe_account_id"],
-        message: "Stripe payouts require a connected account id (acct_...)",
-      });
-    }
-  });
-
-export const settlePayoutBodySchema = z.object({
-  provider_reference: z.string().trim().min(1).max(160),
-  payment_method: z.string().trim().min(1).max(40),
-  paid_at: isoDateTimeSchema.optional(),
-  note: z.string().trim().max(500).optional(),
+export const createPayoutBodySchema = z.object({
+  payroll_item_id: uuidSchema,
+  provider: z.enum(["stripe", "cash"]),
   destination_masked: z.string().trim().max(100).optional(),
+  note: z.string().trim().max(500).optional(),
+  idempotency_key: z.string().trim().min(3).max(120).optional(),
 });
 
 export const cancelPayoutBodySchema = z.object({
@@ -588,6 +569,10 @@ export const listPayoutsQuerySchema = z.object({
   payroll_run_id: uuidSchema.optional(),
   employee_id: uuidSchema.optional(),
   status: z.enum(["pending", "paid", "failed", "cancelled"]).optional(),
+  provider: z.enum(["stripe", "cash"]).optional(),
+  payment_status: z
+    .enum(["pending", "paid", "failed", "cancelled", "employee_confirmed"])
+    .optional(),
   ...paginationShape,
 });
 
@@ -678,4 +663,3 @@ export type CreatePayrollPolicyInput = z.infer<typeof createPayrollPolicyBodySch
 export type CreatePayrollRunInput = z.infer<typeof createPayrollRunBodySchema>;
 export type CreatePayrollAdjustmentInput = z.infer<typeof createPayrollAdjustmentBodySchema>;
 export type CreatePayoutInput = z.infer<typeof createPayoutBodySchema>;
-export type SettlePayoutInput = z.infer<typeof settlePayoutBodySchema>;

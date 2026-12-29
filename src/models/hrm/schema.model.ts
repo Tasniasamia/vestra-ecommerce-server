@@ -21,6 +21,7 @@ const ALLOWED_MODULES = [
   "hrm_payments",
   "hrm_performance",
   "hrm_activity",
+  "salesman",
 ]
   .map((m) => `'${m}'`)
   .join(", ");
@@ -45,6 +46,29 @@ export const HrmSchema = {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_end_time TIME;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_break_minutes INTEGER;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_crosses_midnight BOOLEAN;
+      -- Explicit opt-in for per-employee custom schedule times. Custom times,
+      -- break and crosses-midnight are only stored/applied when this is TRUE.
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_custom_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+
+      -- Backfill the opt-in flag for employees that already had custom values
+      -- stored before the flag existed, then normalise disabled rows so stale
+      -- custom values can never be applied.
+      UPDATE employees SET schedule_custom_enabled = TRUE
+       WHERE schedule_custom_enabled = FALSE
+         AND (schedule_start_time IS NOT NULL
+              OR schedule_end_time IS NOT NULL
+              OR schedule_break_minutes IS NOT NULL
+              OR schedule_crosses_midnight IS NOT NULL);
+      UPDATE employees
+         SET schedule_start_time = NULL,
+             schedule_end_time = NULL,
+             schedule_break_minutes = NULL,
+             schedule_crosses_midnight = NULL
+       WHERE schedule_custom_enabled = FALSE
+         AND (schedule_start_time IS NOT NULL
+              OR schedule_end_time IS NOT NULL
+              OR schedule_break_minutes IS NOT NULL
+              OR schedule_crosses_midnight IS NOT NULL);
 
       DO $$
       BEGIN
@@ -119,7 +143,7 @@ export const HrmSchema = {
           SELECT 1 FROM pg_constraint
           WHERE conname = 'employee_permissions_module_key_check'
             AND conrelid = 'employee_permissions'::regclass
-            AND pg_get_constraintdef(oid) LIKE '%hrm_dashboard%'
+            AND pg_get_constraintdef(oid) LIKE '%salesman%'
         ) THEN
           ALTER TABLE employee_permissions DROP CONSTRAINT IF EXISTS employee_permissions_module_key_check;
           ALTER TABLE employee_permissions
@@ -226,6 +250,9 @@ export const HrmSchema = {
         CREATE UNIQUE INDEX IF NOT EXISTS uq_employee_schedules_active_date
           ON employee_schedules(employee_id, work_date) WHERE status = 'assigned';
       END $$;
+      -- Custom-schedule employees have no assigned shift template, so the
+      -- roster row stores effective timings with a NULL shift_id.
+      ALTER TABLE employee_schedules ALTER COLUMN shift_id DROP NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_schedules_date ON employee_schedules(work_date);
       CREATE INDEX IF NOT EXISTS idx_schedules_employee_date ON employee_schedules(employee_id, work_date DESC);
       CREATE INDEX IF NOT EXISTS idx_schedules_shift ON employee_schedules(shift_id);
@@ -256,6 +283,21 @@ export const HrmSchema = {
       ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS worked_seconds INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS early_leave_seconds INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS overtime_seconds INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS auto_clocked_out BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS auto_clocked_out_at TIMESTAMPTZ;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'attendance_records_auto_clock_out_check' AND conrelid = 'attendance_records'::regclass
+        ) THEN
+          ALTER TABLE attendance_records
+            ADD CONSTRAINT attendance_records_auto_clock_out_check
+            CHECK (auto_clocked_out = FALSE OR clock_out_at IS NOT NULL) NOT VALID;
+        END IF;
+      END $$;
+      CREATE INDEX IF NOT EXISTS idx_attendance_open_clock_ins
+        ON attendance_records(employee_id, work_date) WHERE clock_out_at IS NULL;
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -644,7 +686,7 @@ export const HrmSchema = {
         employee_id        UUID NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
         amount             NUMERIC(12,2) NOT NULL CHECK (amount > 0),
         currency           VARCHAR(3) NOT NULL DEFAULT 'BDT',
-        provider           VARCHAR(32) NOT NULL DEFAULT 'manual',
+        provider           VARCHAR(32) NOT NULL DEFAULT 'cash',
         status             VARCHAR(16) NOT NULL DEFAULT 'pending'
                            CHECK (status IN ('pending','paid','failed','cancelled')),
         idempotency_key    VARCHAR(120) NOT NULL UNIQUE,
@@ -660,12 +702,73 @@ export const HrmSchema = {
       );
       ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
       ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS archived_by UUID REFERENCES users(id) ON DELETE SET NULL;
+      -- Stripe Checkout / Cash confirmation workflow columns.
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS stripe_checkout_session_id VARCHAR(255);
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS stripe_payment_intent_id VARCHAR(255);
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS stripe_payment_status VARCHAR(60);
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS stripe_checkout_url TEXT;
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS transaction_reference VARCHAR(160);
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS payment_status VARCHAR(40) NOT NULL DEFAULT 'pending';
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS confirmed_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE payroll_payouts ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+      ALTER TABLE payroll_payouts ALTER COLUMN provider SET DEFAULT 'cash';
+      -- Payouts support exactly two methods: Stripe Checkout and Cash
+      -- (employee-confirmed). Normalise any legacy provider values before
+      -- replacing provider check constraints so historical rows stay readable.
+      UPDATE payroll_payouts
+         SET provider = 'cash'
+       WHERE provider NOT IN ('stripe', 'cash');
+      DO $$
+      DECLARE
+        c record;
+      BEGIN
+        -- Drop every existing provider check constraint (including legacy
+        -- provider IN ('manual','stripe') definitions).
+        FOR c IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'payroll_payouts'::regclass AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%provider%'
+        LOOP
+          EXECUTE format('ALTER TABLE payroll_payouts DROP CONSTRAINT %I', c.conname);
+        END LOOP;
+        ALTER TABLE payroll_payouts
+          ADD CONSTRAINT payroll_payouts_provider_check
+          CHECK (provider IN ('stripe', 'cash'));
+      END $$;
       CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_payouts_reference
         ON payroll_payouts(provider_reference) WHERE provider_reference IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_payouts_transaction_reference
+        ON payroll_payouts(transaction_reference) WHERE transaction_reference IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_payouts_stripe_session
+        ON payroll_payouts(stripe_checkout_session_id) WHERE stripe_checkout_session_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_payouts_active_item
         ON payroll_payouts(payroll_item_id) WHERE status IN ('pending','paid');
       CREATE INDEX IF NOT EXISTS idx_payroll_payouts_run ON payroll_payouts(payroll_run_id);
       CREATE INDEX IF NOT EXISTS idx_payroll_payouts_employee ON payroll_payouts(employee_id);
+
+      -- Secure, expiring, single-use tokens for Cash payout employee confirmation.
+      -- Only the SHA-256 hash is stored; the raw token exists only in the emailed link.
+      CREATE TABLE IF NOT EXISTS payout_confirmation_tokens (
+        id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        payout_id    UUID NOT NULL REFERENCES payroll_payouts(id) ON DELETE CASCADE,
+        employee_id  UUID NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
+        user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        email        VARCHAR(255) NOT NULL,
+        token_hash   CHAR(64) NOT NULL UNIQUE,
+        expires_at   TIMESTAMPTZ NOT NULL,
+        used_at      TIMESTAMPTZ,
+        confirmed_at TIMESTAMPTZ,
+        cancelled_at TIMESTAMPTZ,
+        revoked_at   TIMESTAMPTZ,
+        created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_payout_confirmation_active_token
+        ON payout_confirmation_tokens(payout_id)
+        WHERE revoked_at IS NULL AND used_at IS NULL AND cancelled_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_payout_confirmation_tokens_payout
+        ON payout_confirmation_tokens(payout_id);
 
       CREATE TABLE IF NOT EXISTS payout_ledger_entries (
         id             BIGSERIAL PRIMARY KEY,

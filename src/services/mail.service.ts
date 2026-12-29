@@ -134,7 +134,9 @@ export async function sendHrmEmail(input: HrmEmailInput): Promise<void> {
   if (!transporter) {
     if (env.NODE_ENV === "development") {
       console.warn(
-        `[SMTP NOT CONFIGURED] HRM email skipped for ${recipient} — ${input.subject}`,
+        `[SMTP NOT CONFIGURED] HRM email skipped for ${recipient} — ${input.subject}${
+          input.actionUrl ? ` — link: ${input.actionUrl}` : ""
+        }`,
       );
       return;
     }

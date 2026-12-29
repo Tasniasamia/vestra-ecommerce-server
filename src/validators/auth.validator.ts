@@ -65,6 +65,7 @@ export const registerBodySchema = z
     password: strongPasswordFieldSchema,
     confirm_password: z.string().optional(),
     phone: phoneFieldSchema.optional(),
+    referral_code: z.string().trim().max(32).optional(),
   })
   .refine((data) => Boolean(data.full_name || data.name), {
     message: "Full name is required",
@@ -82,6 +83,7 @@ export const registerBodySchema = z
     email: data.email,
     password: data.password,
     phone: data.phone,
+    referral_code: data.referral_code?.trim() ? data.referral_code.trim() : undefined,
   }));
 
 export const verifyOtpBodySchema = z

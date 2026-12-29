@@ -75,6 +75,7 @@ async function validateWorkConfig(
     schedule_end_time?: string | null;
     schedule_break_minutes?: number | null;
     schedule_crosses_midnight?: boolean | null;
+    schedule_custom_enabled?: boolean;
   },
   options: { assignShiftChanged?: boolean; previousShiftId?: string | null } = {},
 ): Promise<{ shift: ShiftRecord | null }> {
@@ -89,18 +90,19 @@ async function validateWorkConfig(
     }
   }
 
-  const hasCustomStart = Boolean(employeeLike.schedule_start_time);
-  const hasCustomEnd = Boolean(employeeLike.schedule_end_time);
-  if (hasCustomStart !== hasCustomEnd) {
+  const customEnabled = Boolean(employeeLike.schedule_custom_enabled);
+  const hasCustomStart = customEnabled && Boolean(employeeLike.schedule_start_time);
+  const hasCustomEnd = customEnabled && Boolean(employeeLike.schedule_end_time);
+  if (customEnabled && (!hasCustomStart || !hasCustomEnd)) {
     throw new AppError(
-      "Provide both custom shift start time and end time, or leave both blank to use the assigned shift.",
+      "Custom schedule time is enabled, so both custom start time and custom end time are required.",
       400,
     );
   }
   const needsSchedule = Boolean(employeeLike.working_days && employeeLike.working_days.length > 0);
   if (needsSchedule && !shift && !(hasCustomStart && hasCustomEnd)) {
     throw new AppError(
-      "Assign a shift template or provide custom shift start and end times for the selected working days.",
+      "Assign a shift template or enable custom schedule time with start and end times for the selected working days.",
       400,
     );
   }
@@ -120,10 +122,11 @@ async function validateWorkConfig(
       employment_type: employeeLike.employment_type ?? "full_time",
       assigned_shift_id: employeeLike.assigned_shift_id ?? null,
       working_days: employeeLike.working_days ?? null,
-      schedule_start_time: employeeLike.schedule_start_time ?? null,
-      schedule_end_time: employeeLike.schedule_end_time ?? null,
-      schedule_break_minutes: employeeLike.schedule_break_minutes ?? null,
-      schedule_crosses_midnight: employeeLike.schedule_crosses_midnight ?? null,
+      schedule_start_time: hasCustomStart ? employeeLike.schedule_start_time ?? null : null,
+      schedule_end_time: hasCustomEnd ? employeeLike.schedule_end_time ?? null : null,
+      schedule_break_minutes: customEnabled ? employeeLike.schedule_break_minutes ?? null : null,
+      schedule_crosses_midnight: customEnabled ? employeeLike.schedule_crosses_midnight ?? null : null,
+      schedule_custom_enabled: customEnabled,
       work_location: null,
       present_address: null,
       termination_date: null,
@@ -236,6 +239,7 @@ export const HrmEmployeeService = {
         schedule_end_time: (employee.schedule_end_time as string | null) ?? null,
         schedule_break_minutes: (employee.schedule_break_minutes as number | null) ?? null,
         schedule_crosses_midnight: (employee.schedule_crosses_midnight as boolean | null) ?? null,
+        schedule_custom_enabled: Boolean(employee.schedule_custom_enabled),
         work_location: (employee.work_location as string | null) ?? null,
         present_address: (employee.present_address as string | null) ?? null,
         termination_date: (employee.termination_date as string | null) ?? null,
@@ -314,12 +318,32 @@ export const HrmEmployeeService = {
         }
 
         const workingDays = normalizeWorkingDaysInput(input.working_days) ?? null;
-        const scheduleStartTime = input.schedule_start_time
-          ? formatTimeForDb(input.schedule_start_time)
+        const customEnabled = Boolean(input.schedule_custom_enabled);
+        const scheduleStartTime =
+          customEnabled && input.schedule_start_time
+            ? formatTimeForDb(input.schedule_start_time)
+            : null;
+        const scheduleEndTime =
+          customEnabled && input.schedule_end_time
+            ? formatTimeForDb(input.schedule_end_time)
+            : null;
+        const scheduleBreakMinutes = customEnabled
+          ? input.schedule_break_minutes !== undefined && input.schedule_break_minutes !== null
+            ? input.schedule_break_minutes
+            : 0
           : null;
-        const scheduleEndTime = input.schedule_end_time
-          ? formatTimeForDb(input.schedule_end_time)
-          : null;
+        let scheduleCrossesMidnight: boolean | null = null;
+        if (customEnabled) {
+          scheduleCrossesMidnight =
+            input.schedule_crosses_midnight !== undefined &&
+            input.schedule_crosses_midnight !== null
+              ? input.schedule_crosses_midnight
+              : Boolean(
+                  scheduleStartTime &&
+                    scheduleEndTime &&
+                    scheduleEndTime.slice(0, 5) <= scheduleStartTime.slice(0, 5),
+                );
+        }
         await validateWorkConfig(
           client,
           {
@@ -328,8 +352,9 @@ export const HrmEmployeeService = {
             working_days: workingDays,
             schedule_start_time: scheduleStartTime,
             schedule_end_time: scheduleEndTime,
-            schedule_break_minutes: input.schedule_break_minutes ?? null,
-            schedule_crosses_midnight: input.schedule_crosses_midnight ?? null,
+            schedule_break_minutes: scheduleBreakMinutes,
+            schedule_crosses_midnight: scheduleCrossesMidnight,
+            schedule_custom_enabled: customEnabled,
           },
           { assignShiftChanged: Boolean(input.assigned_shift_id), previousShiftId: null },
         );
@@ -371,8 +396,9 @@ export const HrmEmployeeService = {
             workingDays,
             scheduleStartTime,
             scheduleEndTime,
-            scheduleBreakMinutes: input.schedule_break_minutes ?? null,
-            scheduleCrossesMidnight: input.schedule_crosses_midnight ?? null,
+            scheduleBreakMinutes,
+            scheduleCrossesMidnight: scheduleCrossesMidnight,
+            scheduleCustomEnabled: customEnabled,
             createdBy: actor.userId,
           });
         } catch (err) {
@@ -467,26 +493,48 @@ export const HrmEmployeeService = {
         input.assigned_shift_id !== undefined
           ? input.assigned_shift_id
           : existing.assigned_shift_id ?? null;
-      const mergedStart =
+      const mergedCustomEnabled =
+        input.schedule_custom_enabled !== undefined
+          ? input.schedule_custom_enabled
+          : Boolean(existing.schedule_custom_enabled);
+      let mergedStart =
         input.schedule_start_time !== undefined
           ? input.schedule_start_time
             ? formatTimeForDb(input.schedule_start_time)
             : null
           : existing.schedule_start_time ?? null;
-      const mergedEnd =
+      let mergedEnd =
         input.schedule_end_time !== undefined
           ? input.schedule_end_time
             ? formatTimeForDb(input.schedule_end_time)
             : null
           : existing.schedule_end_time ?? null;
-      const mergedBreak =
+      let mergedBreak =
         input.schedule_break_minutes !== undefined
           ? input.schedule_break_minutes
           : existing.schedule_break_minutes ?? null;
-      const mergedCrosses =
+      let mergedCrosses =
         input.schedule_crosses_midnight !== undefined
           ? input.schedule_crosses_midnight
           : existing.schedule_crosses_midnight ?? null;
+      if (!mergedCustomEnabled) {
+        // Custom timings are stored only while the opt-in flag is enabled.
+        mergedStart = null;
+        mergedEnd = null;
+        mergedBreak = null;
+        mergedCrosses = null;
+      } else {
+        if (mergedStart && mergedEnd) {
+          const computedCross =
+            mergedEnd.slice(0, 5) <= mergedStart.slice(0, 5);
+          if (mergedCrosses === null || mergedCrosses === undefined) {
+            mergedCrosses = computedCross;
+          }
+          if (mergedBreak === null || mergedBreak === undefined) {
+            mergedBreak = 0;
+          }
+        }
+      }
       const scheduleTouched =
         input.assigned_shift_id !== undefined ||
         input.working_days !== undefined ||
@@ -494,6 +542,7 @@ export const HrmEmployeeService = {
         input.schedule_end_time !== undefined ||
         input.schedule_break_minutes !== undefined ||
         input.schedule_crosses_midnight !== undefined ||
+        input.schedule_custom_enabled !== undefined ||
         input.employment_type !== undefined;
       if (scheduleTouched || mergedShiftId || mergedWorkingDays) {
         await validateWorkConfig(
@@ -507,6 +556,7 @@ export const HrmEmployeeService = {
             schedule_end_time: mergedEnd,
             schedule_break_minutes: mergedBreak,
             schedule_crosses_midnight: mergedCrosses,
+            schedule_custom_enabled: mergedCustomEnabled,
           },
           {
             assignShiftChanged: input.assigned_shift_id !== undefined,
@@ -550,20 +600,11 @@ export const HrmEmployeeService = {
             input.working_days !== undefined
               ? normalizeWorkingDaysInput(input.working_days) ?? null
               : undefined,
-          scheduleStartTime:
-            input.schedule_start_time !== undefined
-              ? input.schedule_start_time
-                ? formatTimeForDb(input.schedule_start_time)
-                : null
-              : undefined,
-          scheduleEndTime:
-            input.schedule_end_time !== undefined
-              ? input.schedule_end_time
-                ? formatTimeForDb(input.schedule_end_time)
-                : null
-              : undefined,
-          scheduleBreakMinutes: input.schedule_break_minutes,
-          scheduleCrossesMidnight: input.schedule_crosses_midnight,
+          scheduleStartTime: mergedStart,
+          scheduleEndTime: mergedEnd,
+          scheduleBreakMinutes: mergedBreak,
+          scheduleCrossesMidnight: mergedCrosses,
+          scheduleCustomEnabled: mergedCustomEnabled,
           updatedBy: actor.userId,
         });
       } catch (err) {

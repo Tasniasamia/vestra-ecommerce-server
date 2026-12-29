@@ -1,12 +1,21 @@
-import { query } from "../config/db";
+import type { PoolClient } from "pg";
+import { query, runQuery, withTransaction } from "../config/db";
+import { AppError } from "../utils/AppError";
 import type { LocalizedString } from "./translation.model";
 import type { PaymentMethodCode } from "./payment-method.model";
 
-export type OrderStatus = "placed" | "shipped" | "delivered" | "cancelled";
+/** Canonical order lifecycle. Online payment success never changes this lifecycle. */
+export type OrderStatus = "pending" | "confirmed" | "shipped" | "delivered" | "cancelled";
 
 export type PaymentStatus = "pending" | "success" | "failed" | "cancelled";
 
 export type AdminOrderActionStatus = "shipped" | "delivered" | "cancelled";
+
+export interface OrderActor {
+  userId: string;
+  employeeId?: string | null;
+  isAdmin: boolean;
+}
 
 export interface AdminOrderRecord extends OrderRecord {
   user_full_name?: string | null;
@@ -14,6 +23,12 @@ export interface AdminOrderRecord extends OrderRecord {
   user_phone?: string | null;
   user_role?: string | null;
   item_count?: number;
+  assigned_salesman_name?: string | null;
+  assigned_salesman_email?: string | null;
+  assigned_salesman_user_id?: string | null;
+  confirmed_by_name?: string | null;
+  confirmed_by_email?: string | null;
+  confirmed_by_user_name?: string | null;
 }
 
 export interface OrderListFilters {
@@ -22,12 +37,18 @@ export interface OrderListFilters {
   paymentStatus?: string;
   paymentMethod?: string;
   userId?: string;
+  assignedSalesman?: string;
+  confirmedBySalesman?: string;
+  unassignedOnly?: boolean;
+  /** Non-admin scope: assigned to / confirmed by the employee, plus the unassigned pending queue. */
+  scopeEmployeeId?: string;
   fromDate?: string;
   toDate?: string;
   page: number;
   limit: number;
   sortBy?: string;
   sortDir?: "asc" | "desc";
+  includeItems?: boolean;
 }
 
 export interface OrderItemRecord {
@@ -70,15 +91,109 @@ export interface OrderRecord {
   gateway_session_id: string | null;
   checkout_url: string | null;
   paid_at: string | null;
+  assigned_salesman_employee_id: string | null;
+  assigned_at: string | null;
+  assigned_by_user_id: string | null;
+  confirmed_by_employee_id: string | null;
+  confirmed_by_user_id: string | null;
+  confirmed_at: string | null;
   created_at: string;
   updated_at: string;
   items?: OrderItemRecord[];
+  /* Joined display fields (present on detail/list queries). */
+  assigned_salesman_name?: string | null;
+  assigned_salesman_email?: string | null;
+  assigned_salesman_user_id?: string | null;
+  confirmed_by_name?: string | null;
+  confirmed_by_email?: string | null;
+  confirmed_by_user_name?: string | null;
 }
+
+export interface OrderStatusHistoryRecord {
+  id: number;
+  order_id: number;
+  from_status: string | null;
+  to_status: string;
+  changed_by_user_id: string | null;
+  changed_by_employee_id: string | null;
+  note: string;
+  created_at: string;
+}
+
+const ORDER_SELECT = `
+  SELECT o.*,
+         se.user_id AS assigned_salesman_user_id,
+         su.full_name AS assigned_salesman_name,
+         su.email AS assigned_salesman_email,
+         ce.user_id AS confirmed_by_employee_user_id,
+         cu.full_name AS confirmed_by_name,
+         cu.email AS confirmed_by_email,
+         cbu.full_name AS confirmed_by_user_name
+  FROM orders o
+  LEFT JOIN employees se ON se.id = o.assigned_salesman_employee_id
+  LEFT JOIN users su ON su.id = se.user_id
+  LEFT JOIN employees ce ON ce.id = o.confirmed_by_employee_id
+  LEFT JOIN users cu ON cu.id = ce.user_id
+  LEFT JOIN users cbu ON cbu.id = o.confirmed_by_user_id
+`;
 
 function genOrderNumber(): string {
   const t = Date.now().toString(36).toUpperCase();
   const r = Math.random().toString(36).slice(2, 6).toUpperCase();
   return `VST-${t}-${r}`;
+}
+
+function normalizeOrderRow<T>(r: T): T {
+  const out: Record<string, unknown> = { ...(r as unknown as Record<string, unknown>) };
+  for (const key of ["id", "payment_method_id"]) {
+    if (out[key] !== undefined && out[key] !== null) out[key] = Number(out[key]);
+  }
+  if (out.subtotal !== undefined) out.subtotal = Number(out.subtotal);
+  if (out.shipping_fee !== undefined) out.shipping_fee = Number(out.shipping_fee);
+  if (out.total !== undefined) out.total = Number(out.total);
+  if (out.item_count !== undefined && out.item_count !== null) out.item_count = Number(out.item_count);
+  return out as T;
+}
+
+async function recordStatusHistory(
+  client: PoolClient,
+  input: {
+    orderId: number;
+    fromStatus: string | null;
+    toStatus: string;
+    actor?: OrderActor;
+    note?: string;
+  },
+): Promise<void> {
+  await client.query(
+    `INSERT INTO order_status_history
+       (order_id, from_status, to_status, changed_by_user_id, changed_by_employee_id, note)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      input.orderId,
+      input.fromStatus,
+      input.toStatus,
+      input.actor?.userId ?? null,
+      input.actor?.employeeId ?? null,
+      input.note ?? "",
+    ],
+  );
+}
+
+async function notifyUser(
+  client: PoolClient,
+  userId: string,
+  input: { type: string; title: string; body: string; link?: string },
+): Promise<void> {
+  try {
+    await client.query(
+      `INSERT INTO notifications (user_id, type, title, body, link)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [userId, input.type, input.title, input.body, input.link ?? null],
+    );
+  } catch (err) {
+    console.error("Failed to create notification:", err instanceof Error ? err.message : err);
+  }
 }
 
 export const OrderModel = {
@@ -88,7 +203,7 @@ export const OrderModel = {
         id                   BIGSERIAL PRIMARY KEY,
         order_number         VARCHAR(40) NOT NULL UNIQUE,
         user_id              UUID NOT NULL,
-        status               VARCHAR(32) NOT NULL DEFAULT 'placed',
+        status               VARCHAR(32) NOT NULL DEFAULT 'pending',
         payment_status       VARCHAR(32) NOT NULL DEFAULT 'pending',
         payment_method_code  VARCHAR(32) NOT NULL DEFAULT '',
         payment_method_id    BIGINT,
@@ -129,6 +244,14 @@ export const OrderModel = {
       CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
       CREATE INDEX IF NOT EXISTS idx_orders_number ON orders(order_number);
       CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+
+      -- Salesman assignment / confirmation columns (FK constraints added once employees exists).
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS assigned_salesman_employee_id UUID;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS assigned_by_user_id UUID;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_by_employee_id UUID;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_by_user_id UUID;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
 
       -- Migrate legacy UUID ids (orders / order_items) to numeric BIGSERIAL
       DO $$
@@ -188,6 +311,20 @@ export const OrderModel = {
         END IF;
       END $$;
 
+      -- Order status transition history (audit trail preserved across all lifecycle changes).
+      CREATE TABLE IF NOT EXISTS order_status_history (
+        id                     BIGSERIAL PRIMARY KEY,
+        order_id               BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        from_status            VARCHAR(32),
+        to_status              VARCHAR(32) NOT NULL,
+        changed_by_user_id     UUID REFERENCES users(id) ON DELETE SET NULL,
+        changed_by_employee_id UUID REFERENCES employees(id) ON DELETE SET NULL,
+        note                   TEXT NOT NULL DEFAULT '',
+        created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_order_status_history_order
+        ON order_status_history(order_id, created_at DESC);
+
       -- Reconcile abandoned checkout attempts: an unpaid order whose only
       -- payment attempts failed (and has no live/successful session) can never settle.
       DO $$
@@ -208,13 +345,17 @@ export const OrderModel = {
         END IF;
       END $$;
 
-      -- Canonicalise legacy order lifecycle values to placed / shipped / delivered / cancelled.
-      -- Drop the legacy check constraint first so 'placed' is accepted while rows are migrated.
+      -- Canonicalise legacy lifecycle values to pending / confirmed / shipped / delivered / cancelled.
+      -- Online payment success does NOT change the order status; every new order starts Pending.
       ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_status_check;
 
       UPDATE orders
-         SET status = 'placed', updated_at = NOW()
-       WHERE lower(status) IN ('pending', 'awaiting_payment', 'paid', 'processing');
+         SET status = 'pending', updated_at = NOW()
+       WHERE lower(status) IN ('placed', 'awaiting_payment', 'paid', 'processing', 'pending');
+
+      UPDATE orders
+         SET status = 'confirmed', updated_at = NOW()
+       WHERE lower(status) = 'confirmed';
 
       UPDATE orders
          SET status = 'delivered', updated_at = NOW()
@@ -224,20 +365,15 @@ export const OrderModel = {
          SET status = 'cancelled', updated_at = NOW()
        WHERE lower(status) IN ('failed', 'canceled');
 
-      ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'placed';
+      ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'pending';
       DO $$
       BEGIN
         IF NOT EXISTS (
           SELECT 1 FROM pg_constraint
           WHERE conrelid = 'orders'::regclass AND conname = 'orders_status_check'
         ) THEN
-          -- Keeps legacy aliases valid for any external writer while the API uses canonical values.
           ALTER TABLE orders ADD CONSTRAINT orders_status_check
-            CHECK (status IN (
-              'placed', 'shipped', 'delivered', 'cancelled',
-              'pending', 'awaiting_payment', 'paid', 'processing',
-              'completed', 'failed', 'canceled'
-            ));
+            CHECK (status IN ('pending', 'confirmed', 'shipped', 'delivered', 'cancelled'));
         END IF;
       END $$;
 
@@ -258,7 +394,7 @@ export const OrderModel = {
       UPDATE orders
          SET payment_status = 'pending', paid_at = NULL, updated_at = NOW()
        WHERE lower(payment_method_code) = 'cod'
-         AND lower(status) IN ('placed', 'shipped')
+         AND lower(status) IN ('pending', 'confirmed', 'shipped')
          AND (lower(payment_status) <> 'pending' OR paid_at IS NOT NULL);
 
       UPDATE orders
@@ -313,84 +449,85 @@ export const OrderModel = {
     const shipping = input.shippingFee ?? 0;
     const total = subtotal + shipping;
     const orderNumber = genOrderNumber();
-
     const isCod = input.paymentMethodCode.trim().toLowerCase() === "cod";
-    const { rows } = await query<OrderRecord>(
-      `INSERT INTO orders (
-        order_number, user_id, status, payment_status,
-        payment_method_code, payment_method_id, currency,
-        subtotal, shipping_fee, total,
-        customer_name, customer_email, customer_phone,
-        shipping_address, shipping_city, shipping_state, shipping_zip, shipping_country,
-        notes, transaction_id
-      ) VALUES (
-        $1,$2,'placed','pending',
-        $3,$4,$5,
-        $6,$7,$8,
-        $9,$10,$11,
-        $12,$13,$14,$15,$16,
-        $17,$18
-      ) RETURNING *`,
-      [
-        orderNumber,
-        input.userId,
-        input.paymentMethodCode,
-        input.paymentMethodId ?? null,
-        input.currency ?? "USD",
-        subtotal,
-        shipping,
-        total,
-        input.customerName,
-        input.customerEmail,
-        input.customerPhone ?? "",
-        input.shippingAddress ?? "",
-        input.shippingCity ?? "",
-        input.shippingState ?? "",
-        input.shippingZip ?? "",
-        input.shippingCountry ?? "",
-        input.notes ?? "",
-        isCod ? `COD-${orderNumber}` : null,
-      ],
-    );
 
-    const order = rows[0];
-    for (const item of input.items) {
-      await query(
-        `INSERT INTO order_items (
-          order_id, product_id, product_slug, product_name, thumbnail_url,
-          variant_id, size, color, quantity, unit_price, line_total
-        ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11)`,
+    const orderId = await withTransaction(async (client) => {
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO orders (
+          order_number, user_id, status, payment_status,
+          payment_method_code, payment_method_id, currency,
+          subtotal, shipping_fee, total,
+          customer_name, customer_email, customer_phone,
+          shipping_address, shipping_city, shipping_state, shipping_zip, shipping_country,
+          notes, transaction_id
+        ) VALUES (
+          $1,$2,'pending','pending',
+          $3,$4,$5,
+          $6,$7,$8,
+          $9,$10,$11,
+          $12,$13,$14,$15,$16,
+          $17,$18
+        ) RETURNING id`,
         [
-          order.id,
-          item.productId,
-          item.productSlug,
-          JSON.stringify(item.productName ?? {}),
-          item.thumbnailUrl,
-          item.variantId,
-          item.size,
-          item.color,
-          item.quantity,
-          item.unitPrice,
-          item.unitPrice * item.quantity,
+          orderNumber,
+          input.userId,
+          input.paymentMethodCode,
+          input.paymentMethodId ?? null,
+          input.currency ?? "USD",
+          subtotal,
+          shipping,
+          total,
+          input.customerName,
+          input.customerEmail,
+          input.customerPhone ?? "",
+          input.shippingAddress ?? "",
+          input.shippingCity ?? "",
+          input.shippingState ?? "",
+          input.shippingZip ?? "",
+          input.shippingCountry ?? "",
+          input.notes ?? "",
+          isCod ? `COD-${orderNumber}` : null,
         ],
       );
-    }
+      const id = Number(rows[0].id);
+      for (const item of input.items) {
+        await client.query(
+          `INSERT INTO order_items (
+            order_id, product_id, product_slug, product_name, thumbnail_url,
+            variant_id, size, color, quantity, unit_price, line_total
+          ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11)`,
+          [
+            id,
+            item.productId,
+            item.productSlug,
+            JSON.stringify(item.productName ?? {}),
+            item.thumbnailUrl,
+            item.variantId,
+            item.size,
+            item.color,
+            item.quantity,
+            item.unitPrice,
+            item.unitPrice * item.quantity,
+          ],
+        );
+      }
+      await recordStatusHistory(client, {
+        orderId: id,
+        fromStatus: null,
+        toStatus: "pending",
+        note: "Order created",
+      });
+      return id;
+    });
 
-    return this.findById(Number(order.id), true) as Promise<OrderRecord>;
+    return (await this.findById(orderId, true)) as OrderRecord;
   },
 
   async findById(id: number, withItems = false): Promise<OrderRecord | null> {
-    const { rows } = await query<OrderRecord>("SELECT * FROM orders WHERE id = $1 LIMIT 1", [id]);
+    const { rows } = await query<OrderRecord>(`${ORDER_SELECT} WHERE o.id = $1 LIMIT 1`, [id]);
     if (!rows[0]) return null;
-    const order = {
-      ...rows[0],
-      id: Number(rows[0].id),
-      subtotal: Number(rows[0].subtotal),
-      shipping_fee: Number(rows[0].shipping_fee),
-      total: Number(rows[0].total),
-      payment_method_id:
-        rows[0].payment_method_id !== null ? Number(rows[0].payment_method_id) : null,
-    };
+    const order = normalizeOrderRow(rows[0]);
+    delete (order as unknown as Record<string, unknown>).confirmed_by_employee_user_id;
     if (withItems) {
       const items = await query<OrderItemRecord>(
         "SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC",
@@ -411,8 +548,8 @@ export const OrderModel = {
   },
 
   async findByOrderNumber(orderNumber: string): Promise<OrderRecord | null> {
-    const { rows } = await query<OrderRecord>(
-      "SELECT * FROM orders WHERE order_number = $1 LIMIT 1",
+    const { rows } = await query<{ id: string }>(
+      "SELECT id FROM orders WHERE order_number = $1 LIMIT 1",
       [orderNumber],
     );
     if (!rows[0]) return null;
@@ -421,47 +558,98 @@ export const OrderModel = {
 
   async listByUser(userId: string): Promise<OrderRecord[]> {
     const { rows } = await query<OrderRecord>(
-      `SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      `${ORDER_SELECT} WHERE o.user_id = $1 ORDER BY o.created_at DESC LIMIT 50`,
       [userId],
     );
+    return rows.map((r) => {
+      const order = normalizeOrderRow(r);
+      delete (order as unknown as Record<string, unknown>).confirmed_by_employee_user_id;
+      return order;
+    });
+  },
+
+  async listStatusHistory(orderId: number): Promise<OrderStatusHistoryRecord[]> {
+    const { rows } = await query<OrderStatusHistoryRecord>(
+      `SELECT * FROM order_status_history
+       WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100`,
+      [orderId],
+    );
+    return rows.map((r) => ({ ...r, id: Number(r.id), order_id: Number(r.order_id) }));
+  },
+
+  async listAssignmentHistory(
+    orderId: number,
+  ): Promise<
+    Array<{
+      id: number;
+      order_id: number;
+      from_salesman_employee_id: string | null;
+      to_salesman_employee_id: string | null;
+      assigned_by_user_id: string | null;
+      note: string;
+      created_at: string;
+      from_salesman_name?: string | null;
+      to_salesman_name?: string | null;
+    }>
+  > {
+    const { rows } = await query<Record<string, unknown>>(
+      `SELECT h.*,
+              fu.full_name AS from_salesman_name,
+              tu.full_name AS to_salesman_name
+       FROM order_assignment_history h
+       LEFT JOIN employees fe ON fe.id = h.from_salesman_employee_id
+       LEFT JOIN users fu ON fu.id = fe.user_id
+       LEFT JOIN employees te ON te.id = h.to_salesman_employee_id
+       LEFT JOIN users tu ON tu.id = te.user_id
+       WHERE h.order_id = $1
+       ORDER BY h.created_at DESC, h.id DESC
+       LIMIT 50`,
+      [orderId],
+    );
     return rows.map((r) => ({
-      ...r,
       id: Number(r.id),
-      subtotal: Number(r.subtotal),
-      shipping_fee: Number(r.shipping_fee),
-      total: Number(r.total),
+      order_id: Number(r.order_id),
+      from_salesman_employee_id: (r.from_salesman_employee_id as string | null) ?? null,
+      to_salesman_employee_id: (r.to_salesman_employee_id as string | null) ?? null,
+      assigned_by_user_id: (r.assigned_by_user_id as string | null) ?? null,
+      note: String(r.note ?? ""),
+      created_at: String(r.created_at),
+      from_salesman_name: (r.from_salesman_name as string | null) ?? null,
+      to_salesman_name: (r.to_salesman_name as string | null) ?? null,
     }));
   },
 
-  /** Admin: paginated / searchable list of all orders with customer + item count. */
+  /** Paginated / searchable list. Scope filtering is applied for non-admin staff. */
   async listAll(
     filters: OrderListFilters,
   ): Promise<{ items: AdminOrderRecord[]; total: number }> {
     const conditions: string[] = [];
     const values: unknown[] = [];
+    const push = (value: unknown) => {
+      values.push(value);
+      return `$${values.length}`;
+    };
 
     if (filters.search) {
-      values.push(`%${filters.search}%`);
-      const i = values.length;
+      const p = push(`%${filters.search}%`);
       conditions.push(
-        `(o.order_number ILIKE $${i} OR o.customer_name ILIKE $${i} OR o.customer_email ILIKE $${i}
-          OR o.customer_phone ILIKE $${i} OR COALESCE(o.transaction_id, '') ILIKE $${i}
-          OR o.payment_method_code ILIKE $${i} OR COALESCE(u.full_name, '') ILIKE $${i}
-          OR COALESCE(u.email, '') ILIKE $${i})`,
+        `(o.order_number ILIKE ${p} OR o.customer_name ILIKE ${p} OR o.customer_email ILIKE ${p}
+          OR o.customer_phone ILIKE ${p} OR COALESCE(o.transaction_id, '') ILIKE ${p}
+          OR o.payment_method_code ILIKE ${p} OR COALESCE(u.full_name, '') ILIKE ${p}
+          OR COALESCE(u.email, '') ILIKE ${p} OR COALESCE(su.full_name, '') ILIKE ${p})`,
       );
     }
     if (filters.status) {
       const status = filters.status.toLowerCase().trim();
       const statusGroup =
-        status === "placed"
-          ? ["placed", "pending", "awaiting_payment", "paid"]
+        status === "pending" || status === "placed"
+          ? ["pending", "placed", "awaiting_payment", "paid", "processing"]
           : status === "delivered"
             ? ["delivered", "completed"]
             : status === "cancelled"
               ? ["cancelled", "canceled", "failed"]
               : [status];
-      values.push(statusGroup);
-      conditions.push(`lower(o.status) = ANY($${values.length}::text[])`);
+      conditions.push(`lower(o.status) = ANY(${push(statusGroup)}::text[])`);
     }
     if (filters.paymentStatus) {
       const raw = filters.paymentStatus.toLowerCase().trim();
@@ -473,7 +661,7 @@ export const OrderModel = {
             : raw === "canceled" || raw === "cancel"
               ? "cancelled"
               : raw;
-      values.push(paymentStatus);
+      const p = push(paymentStatus);
       conditions.push(
         `CASE lower(o.payment_status)
            WHEN 'paid' THEN 'success'
@@ -482,32 +670,51 @@ export const OrderModel = {
            WHEN 'awaiting_payment' THEN 'pending'
            WHEN 'canceled' THEN 'cancelled'
            ELSE lower(o.payment_status)
-         END = lower($${values.length})`,
+         END = lower(${p})`,
       );
     }
     if (filters.paymentMethod) {
-      values.push(filters.paymentMethod);
-      conditions.push(`lower(o.payment_method_code) = lower($${values.length})`);
+      conditions.push(`lower(o.payment_method_code) = lower(${push(filters.paymentMethod)})`);
     }
     if (filters.userId) {
-      values.push(filters.userId);
-      conditions.push(`o.user_id = $${values.length}`);
+      conditions.push(`o.user_id = ${push(filters.userId)}`);
+    }
+    if (filters.assignedSalesman) {
+      conditions.push(`o.assigned_salesman_employee_id = ${push(filters.assignedSalesman)}`);
+    }
+    if (filters.confirmedBySalesman) {
+      conditions.push(`o.confirmed_by_employee_id = ${push(filters.confirmedBySalesman)}`);
+    }
+    if (filters.unassignedOnly) {
+      conditions.push("o.assigned_salesman_employee_id IS NULL");
+    }
+    if (filters.scopeEmployeeId) {
+      const p = push(filters.scopeEmployeeId);
+      conditions.push(
+        `(o.assigned_salesman_employee_id = ${p} OR o.confirmed_by_employee_id = ${p}
+          OR (o.assigned_salesman_employee_id IS NULL AND o.status = 'pending'))`,
+      );
     }
     if (filters.fromDate) {
-      values.push(filters.fromDate);
-      conditions.push(`o.created_at >= $${values.length}::date`);
+      conditions.push(`o.created_at >= ${push(filters.fromDate)}::date`);
     }
     if (filters.toDate) {
-      values.push(filters.toDate);
-      conditions.push(`o.created_at < ($${values.length}::date + interval '1 day')`);
+      conditions.push(`o.created_at < (${push(filters.toDate)}::date + interval '1 day')`);
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const joins = `
+      LEFT JOIN users u ON u.id = o.user_id
+      LEFT JOIN employees se ON se.id = o.assigned_salesman_employee_id
+      LEFT JOIN users su ON su.id = se.user_id
+    `;
 
     const sortColumns: Record<string, string> = {
       created_at: "o.created_at",
       updated_at: "o.updated_at",
       paid_at: "o.paid_at",
+      confirmed_at: "o.confirmed_at",
+      assigned_at: "o.assigned_at",
       total: "o.total",
       status: "o.status",
       payment_status: "o.payment_status",
@@ -520,7 +727,7 @@ export const OrderModel = {
     const countResult = await query<{ count: string }>(
       `SELECT COUNT(*)::text AS count
        FROM orders o
-       LEFT JOIN users u ON u.id = o.user_id
+       ${joins}
        ${where}`,
       values,
     );
@@ -530,94 +737,342 @@ export const OrderModel = {
     const limit = Math.min(100, Math.max(1, filters.limit || 20));
     const offset = (page - 1) * limit;
 
-    const queryValues = [...values, limit, offset];
-    const { rows } = await query<AdminOrderRecord>(
+    const { rows } = await query<Record<string, unknown>>(
       `SELECT o.*,
               u.full_name AS user_full_name,
               u.email AS user_email,
               u.phone AS user_phone,
               u.role AS user_role,
+              su.full_name AS assigned_salesman_name,
+              su.email AS assigned_salesman_email,
+              se.user_id AS assigned_salesman_user_id,
+              cu.full_name AS confirmed_by_name,
+              cu.email AS confirmed_by_email,
+              cbu.full_name AS confirmed_by_user_name,
               (SELECT COALESCE(SUM(oi.quantity), 0) FROM order_items oi WHERE oi.order_id = o.id)::int AS item_count
        FROM orders o
-       LEFT JOIN users u ON u.id = o.user_id
+       ${joins}
+       LEFT JOIN employees ce ON ce.id = o.confirmed_by_employee_id
+       LEFT JOIN users cu ON cu.id = ce.user_id
+       LEFT JOIN users cbu ON cbu.id = o.confirmed_by_user_id
        ${where}
        ORDER BY ${sortColumn} ${sortDir}, o.id DESC
        LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
-      queryValues,
+      [...values, limit, offset],
     );
 
-    const items = rows.map((r) => ({
-      ...r,
-      id: Number(r.id),
-      subtotal: Number(r.subtotal),
-      shipping_fee: Number(r.shipping_fee),
-      total: Number(r.total),
-      payment_method_id: r.payment_method_id !== null ? Number(r.payment_method_id) : null,
-      item_count: Number(r.item_count ?? 0),
-    }));
+    const items = rows.map((r) => normalizeOrderRow(r) as unknown as AdminOrderRecord);
+
+    if (filters.includeItems && items.length > 0) {
+      const ids = items.map((i) => i.id);
+      const itemRows = await query<OrderItemRecord>(
+        "SELECT * FROM order_items WHERE order_id = ANY($1::bigint[]) ORDER BY id ASC",
+        [ids],
+      );
+      const byOrder = new Map<number, OrderItemRecord[]>();
+      for (const r of itemRows.rows) {
+        const oid = Number(r.order_id);
+        const item: OrderItemRecord = {
+          ...r,
+          id: Number(r.id),
+          order_id: oid,
+          product_id: Number(r.product_id),
+          quantity: Number(r.quantity),
+          unit_price: Number(r.unit_price),
+          line_total: Number(r.line_total),
+          product_name: r.product_name ?? {},
+        };
+        const list = byOrder.get(oid) ?? [];
+        list.push(item);
+        byOrder.set(oid, list);
+      }
+      for (const item of items) {
+        item.items = byOrder.get(item.id) ?? [];
+      }
+    }
 
     return { items, total };
   },
 
-  /** Admin: update fulfillment lifecycle status (shipped / delivered / cancelled). */
+  /**
+   * Atomically confirm a Pending order. Locks the order row so concurrent confirmations
+   * cannot both succeed; records the confirming salesman/user and timestamp.
+   */
+  async confirmOrder(
+    id: number,
+    actor: OrderActor,
+    note = "",
+  ): Promise<{ order: OrderRecord; changed: boolean }> {
+    const changed = await withTransaction(async (client) => {
+      const { rows } = await client.query<OrderRecord>(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+      const order = rows[0];
+      if (!order) throw new AppError("Order not found.", 404);
+
+      if (order.status === "cancelled") {
+        throw new AppError("Cancelled orders cannot be confirmed.", 400);
+      }
+      if (order.confirmed_at || ["confirmed", "shipped", "delivered"].includes(order.status)) {
+        throw new AppError("Order has already been confirmed.", 409);
+      }
+      if (order.status !== "pending") {
+        throw new AppError(`Only pending orders can be confirmed (current: ${order.status}).`, 400);
+      }
+
+      if (!actor.isAdmin) {
+        if (!actor.employeeId) throw new AppError("Salesman profile required.", 403);
+        if (
+          order.assigned_salesman_employee_id &&
+          order.assigned_salesman_employee_id !== actor.employeeId
+        ) {
+          throw new AppError("This order is assigned to another salesman.", 403);
+        }
+      }
+
+      // Credit the acting salesman, or the assigned salesman when an admin confirms on their behalf.
+      const confirmerEmployeeId = actor.employeeId ?? order.assigned_salesman_employee_id ?? null;
+
+      const updated = await client.query<{ id: string }>(
+        `UPDATE orders
+         SET status = 'confirmed',
+             confirmed_at = NOW(),
+             confirmed_by_user_id = $2,
+             confirmed_by_employee_id = $3,
+             assigned_salesman_employee_id = COALESCE(assigned_salesman_employee_id, $3::uuid),
+             assigned_at = CASE
+               WHEN assigned_salesman_employee_id IS NULL AND $3::uuid IS NOT NULL THEN NOW()
+               ELSE assigned_at
+             END,
+             updated_at = NOW()
+         WHERE id = $1 AND status = 'pending'
+         RETURNING id`,
+        [id, actor.userId, confirmerEmployeeId],
+      );
+      if (!updated.rowCount) {
+        throw new AppError("Order has already been confirmed or updated.", 409);
+      }
+
+      await recordStatusHistory(client, {
+        orderId: id,
+        fromStatus: "pending",
+        toStatus: "confirmed",
+        actor,
+        note,
+      });
+
+      if (confirmerEmployeeId) {
+        const empRes = await client.query<{ user_id: string }>(
+          "SELECT user_id FROM employees WHERE id = $1",
+          [confirmerEmployeeId],
+        );
+        const confirmerUserId = empRes.rows[0]?.user_id;
+        if (confirmerUserId && confirmerUserId !== actor.userId) {
+          await notifyUser(client, confirmerUserId, {
+            type: "order.confirmed",
+            title: "Order confirmed",
+            body: `Order ${order.order_number} was confirmed.`,
+            link: "/employee/salesman/orders",
+          });
+        }
+      }
+      return true;
+    });
+
+    const order = await this.findById(id, true);
+    if (!order) throw new AppError("Order not found.", 404);
+    return { order, changed };
+  },
+
+  /** Admin: assign or reassign an order to a designated salesman (or unassign). */
+  async assignSalesman(
+    id: number,
+    salesmanEmployeeId: string | null,
+    actorUserId: string,
+    note = "",
+  ): Promise<{ order: OrderRecord; changed: boolean }> {
+    let changed = false;
+    await withTransaction(async (client) => {
+      const { rows } = await client.query<OrderRecord>(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+      const order = rows[0];
+      if (!order) throw new AppError("Order not found.", 404);
+      if (order.status === "delivered" || order.status === "cancelled") {
+        throw new AppError("Delivered or cancelled orders cannot be reassigned.", 400);
+      }
+      if ((order.assigned_salesman_employee_id ?? null) === (salesmanEmployeeId ?? null)) {
+        return;
+      }
+
+      let targetUserId: string | null = null;
+      if (salesmanEmployeeId) {
+        const empRes = await client.query<{
+          id: string;
+          user_id: string;
+          is_salesman: boolean;
+          status: string;
+          user_role: string;
+        }>(
+          `SELECT e.id, e.user_id, e.is_salesman, e.status, u.role AS user_role
+           FROM employees e JOIN users u ON u.id = e.user_id
+           WHERE e.id = $1 LIMIT 1`,
+          [salesmanEmployeeId],
+        );
+        const emp = empRes.rows[0];
+        if (!emp) throw new AppError("Salesman not found.", 404);
+        if (!emp.is_salesman || emp.status === "terminated" || emp.user_role !== "employee") {
+          throw new AppError("Selected employee is not an active salesman.", 400);
+        }
+        targetUserId = emp.user_id;
+      }
+
+      await client.query(
+        `UPDATE orders
+         SET assigned_salesman_employee_id = $2,
+             assigned_at = CASE WHEN $2::uuid IS NULL THEN NULL ELSE NOW() END,
+             assigned_by_user_id = $3,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [id, salesmanEmployeeId, actorUserId],
+      );
+      await client.query(
+        `INSERT INTO order_assignment_history
+           (order_id, from_salesman_employee_id, to_salesman_employee_id, assigned_by_user_id, note)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [id, order.assigned_salesman_employee_id ?? null, salesmanEmployeeId, actorUserId, note],
+      );
+      if (targetUserId) {
+        await notifyUser(client, targetUserId, {
+          type: "order.assigned",
+          title: "New order assigned",
+          body: `Order ${order.order_number} has been assigned to you for confirmation.`,
+          link: "/employee/salesman/orders",
+        });
+      }
+      changed = true;
+    });
+    const order = await this.findById(id, true);
+    if (!order) throw new AppError("Order not found.", 404);
+    return { order, changed };
+  },
+
+  /**
+   * Advance fulfillment status: Confirmed → Shipped → Delivered, or cancel from
+   * Pending/Confirmed. Payment status stays independent (COD settles on delivery).
+   */
   async updateStatus(
     id: number,
     status: AdminOrderActionStatus,
-    note?: string,
-  ): Promise<OrderRecord | null> {
-    if (status === "cancelled") {
-      await query(
-        `UPDATE orders SET
-           status = 'cancelled',
-           payment_status = CASE WHEN payment_status = 'success' THEN payment_status ELSE 'cancelled' END,
-           notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
-           updated_at = NOW()
-         WHERE id = $1`,
-        [id, note ?? ""],
+    note = "",
+    actor?: OrderActor,
+  ): Promise<{ order: OrderRecord | null; changed: boolean }> {
+    let changed = false;
+    await withTransaction(async (client) => {
+      const { rows } = await client.query<OrderRecord>(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [id],
       );
-    } else if (status === "delivered") {
-      // Delivering a COD order collects the cash — mark its payment successful now.
-      await query(
-        `UPDATE orders SET
-           status = 'delivered',
-           payment_status = CASE
-             WHEN lower(payment_method_code) = 'cod' THEN 'success'
-             ELSE payment_status
-           END,
-           paid_at = CASE
-             WHEN lower(payment_method_code) = 'cod' THEN COALESCE(paid_at, NOW())
-             ELSE paid_at
-           END,
-           transaction_id = CASE
-             WHEN lower(payment_method_code) = 'cod' AND COALESCE(transaction_id, '') = ''
-               THEN 'COD-' || order_number
-             ELSE transaction_id
-           END,
-           notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
-           updated_at = NOW()
-         WHERE id = $1`,
-        [id, note ?? ""],
-      );
-    } else {
-      await query(
-        `UPDATE orders SET
-           status = $2,
-           notes = CASE WHEN $3 <> '' THEN $3 ELSE notes END,
-           updated_at = NOW()
-         WHERE id = $1`,
-        [id, status, note ?? ""],
-      );
-    }
-    return this.findById(id, true);
+      const existing = rows[0];
+      if (!existing) throw new AppError("Order not found.", 404);
+
+      if (actor && !actor.isAdmin) {
+        if (!actor.employeeId) throw new AppError("Staff profile required.", 403);
+        const ownsOrder =
+          existing.assigned_salesman_employee_id === actor.employeeId ||
+          existing.confirmed_by_employee_id === actor.employeeId;
+        if (!ownsOrder) {
+          throw new AppError("This order is outside your assigned scope.", 403);
+        }
+      }
+
+      if (existing.status === "delivered" && status !== "delivered") {
+        throw new AppError("Delivered orders cannot be updated.", 400);
+      }
+      if (existing.status === "cancelled" && status !== "cancelled") {
+        throw new AppError("Cancelled orders cannot be updated.", 400);
+      }
+      if (existing.status === status) {
+        return;
+      }
+      if (status === "shipped" && existing.status !== "confirmed") {
+        throw new AppError("Order must be confirmed before it can be shipped.", 400);
+      }
+      if (status === "delivered" && existing.status !== "shipped") {
+        throw new AppError("Order must be shipped before it can be delivered.", 400);
+      }
+      if (status === "cancelled" && existing.status === "shipped") {
+        throw new AppError("Shipped orders cannot be cancelled.", 400);
+      }
+      if (status === "shipped" && existing.status === "confirmed") {
+        // allowed
+      }
+
+      if (status === "cancelled") {
+        await client.query(
+          `UPDATE orders SET
+             status = 'cancelled',
+             payment_status = CASE WHEN payment_status = 'success' THEN payment_status ELSE 'cancelled' END,
+             notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
+             updated_at = NOW()
+           WHERE id = $1`,
+          [id, note],
+        );
+      } else if (status === "delivered") {
+        // Delivering a COD order collects the cash — mark its payment successful now.
+        await client.query(
+          `UPDATE orders SET
+             status = 'delivered',
+             payment_status = CASE
+               WHEN lower(payment_method_code) = 'cod' THEN 'success'
+               ELSE payment_status
+             END,
+             paid_at = CASE
+               WHEN lower(payment_method_code) = 'cod' THEN COALESCE(paid_at, NOW())
+               ELSE paid_at
+             END,
+             transaction_id = CASE
+               WHEN lower(payment_method_code) = 'cod' AND COALESCE(transaction_id, '') = ''
+                 THEN 'COD-' || order_number
+               ELSE transaction_id
+             END,
+             notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
+             updated_at = NOW()
+           WHERE id = $1`,
+          [id, note],
+        );
+      } else {
+        await client.query(
+          `UPDATE orders SET
+             status = $2,
+             notes = CASE WHEN $3 <> '' THEN $3 ELSE notes END,
+             updated_at = NOW()
+           WHERE id = $1`,
+          [id, status, note],
+        );
+      }
+
+      await recordStatusHistory(client, {
+        orderId: id,
+        fromStatus: existing.status,
+        toStatus: status,
+        actor,
+        note,
+      });
+      changed = true;
+    });
+    return { order: await this.findById(id, true), changed };
   },
 
+  /** Payment success: records payment state only — the order lifecycle stays untouched. */
   async markPaid(
     id: number,
     meta?: { transactionId?: string; gatewaySessionId?: string },
   ): Promise<OrderRecord | null> {
     await query(
       `UPDATE orders SET
-         status = CASE WHEN lower(status) IN ('shipped', 'delivered') THEN status ELSE 'placed' END,
          payment_status = 'success',
          transaction_id = COALESCE($2, transaction_id),
          gateway_session_id = COALESCE($3, gateway_session_id),
@@ -630,28 +1085,62 @@ export const OrderModel = {
   },
 
   async markFailed(id: number, reason?: string): Promise<OrderRecord | null> {
-    await query(
-      `UPDATE orders SET
-         status = 'cancelled',
-         payment_status = 'failed',
-         notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
-         updated_at = NOW()
-       WHERE id = $1 AND payment_status <> 'success'`,
-      [id, reason ?? ""],
-    );
+    await withTransaction(async (client) => {
+      const { rows } = await client.query<OrderRecord>(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+      const order = rows[0];
+      if (!order || order.payment_status === "success") return;
+      const nextStatus = order.status === "pending" ? "cancelled" : order.status;
+      await client.query(
+        `UPDATE orders SET
+           status = $2,
+           payment_status = 'failed',
+           notes = CASE WHEN $3 <> '' THEN $3 ELSE notes END,
+           updated_at = NOW()
+         WHERE id = $1`,
+        [id, nextStatus, reason ?? ""],
+      );
+      if (nextStatus !== order.status) {
+        await recordStatusHistory(client, {
+          orderId: id,
+          fromStatus: order.status,
+          toStatus: nextStatus,
+          note: reason || "Online payment failed",
+        });
+      }
+    });
     return this.findById(id, true);
   },
 
   async markCancelled(id: number, reason?: string): Promise<OrderRecord | null> {
-    await query(
-      `UPDATE orders SET
-         status = 'cancelled',
-         payment_status = 'cancelled',
-         notes = CASE WHEN $2 <> '' THEN $2 ELSE notes END,
-         updated_at = NOW()
-       WHERE id = $1 AND payment_status <> 'success'`,
-      [id, reason ?? ""],
-    );
+    await withTransaction(async (client) => {
+      const { rows } = await client.query<OrderRecord>(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+      const order = rows[0];
+      if (!order || order.payment_status === "success") return;
+      const nextStatus = order.status === "pending" ? "cancelled" : order.status;
+      await client.query(
+        `UPDATE orders SET
+           status = $2,
+           payment_status = 'cancelled',
+           notes = CASE WHEN $3 <> '' THEN $3 ELSE notes END,
+           updated_at = NOW()
+         WHERE id = $1`,
+        [id, nextStatus, reason ?? ""],
+      );
+      if (nextStatus !== order.status) {
+        await recordStatusHistory(client, {
+          orderId: id,
+          fromStatus: order.status,
+          toStatus: nextStatus,
+          note: reason || "Online payment cancelled",
+        });
+      }
+    });
     return this.findById(id, true);
   },
 
@@ -675,3 +1164,40 @@ export const OrderModel = {
     );
   },
 };
+
+/** Exposed for other modules that need to check existence on a transaction client. */
+export async function lockOrderRow(
+  client: PoolClient,
+  id: number,
+): Promise<OrderRecord | null> {
+  const { rows } = await client.query<OrderRecord>("SELECT * FROM orders WHERE id = $1 FOR UPDATE", [
+    id,
+  ]);
+  return rows[0] ?? null;
+}
+
+/** Record a payment-related order cancellation from payment flows on a transaction client. */
+export async function recordOrderHistoryWithClient(
+  client: PoolClient,
+  input: { orderId: number; fromStatus: string | null; toStatus: string; note?: string },
+): Promise<void> {
+  await recordStatusHistory(client, {
+    orderId: input.orderId,
+    fromStatus: input.fromStatus,
+    toStatus: input.toStatus,
+    note: input.note,
+  });
+}
+
+/** Small helper so callers can keep using a transaction client for order reads. */
+export async function findOrderWithClient(
+  client: PoolClient,
+  id: number,
+): Promise<OrderRecord | null> {
+  const { rows } = await runQuery<OrderRecord>(
+    client,
+    `${ORDER_SELECT} WHERE o.id = $1 LIMIT 1`,
+    [id],
+  );
+  return rows[0] ? normalizeOrderRow(rows[0]) : null;
+}

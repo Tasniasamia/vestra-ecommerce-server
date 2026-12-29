@@ -33,12 +33,15 @@ import {
   addDays,
   dhakaDateOfTimestamp,
   dhakaLocalToIso,
+  eachDate,
   formatTimeForDb,
   minutesBetween,
   todayDhaka,
 } from "../../utils/hrm-date";
 import type { HrmEmployeeRecord } from "../../types";
 import {
+  buildEffectiveScheduleWindow,
+  buildWorkConfigFromEmployee,
   loadEmployeeWorkConfig,
   resolveScheduleCalendar,
   resolveScheduleForDate,
@@ -201,6 +204,46 @@ function asMetricsSchedule(schedule: ResolvedSchedule | ScheduleWithDetails | nu
   };
 }
 
+/**
+ * Effective schedule window for an employee on a date, honouring enabled
+ * custom schedule times/break and falling back to the selected shift template.
+ */
+async function resolveScheduleWindowForEmployee(
+  client: PoolClient,
+  employee: HrmEmployeeRecord,
+  shift: ShiftRecord | null,
+  workDate: string,
+): Promise<{
+  scheduledStart: string;
+  scheduledEnd: string;
+  shiftId: string | null;
+  breakMinutes: number;
+}> {
+  const config = buildWorkConfigFromEmployee(employee, shift);
+  const window = buildEffectiveScheduleWindow(config, workDate);
+  if (window) {
+    return {
+      scheduledStart: window.scheduledStart,
+      scheduledEnd: window.scheduledEnd,
+      shiftId: window.shiftId,
+      breakMinutes: window.breakMinutes,
+    };
+  }
+  if (shift) {
+    const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, workDate);
+    return {
+      scheduledStart,
+      scheduledEnd,
+      shiftId: shift.id,
+      breakMinutes: Number(shift.break_minutes) || 0,
+    };
+  }
+  throw new AppError(
+    "This employee has no assigned shift or enabled custom schedule time for this date.",
+    400,
+  );
+}
+
 async function findScheduleForAttendance(
   employeeId: string,
   workDate: string,
@@ -211,10 +254,317 @@ async function findScheduleForAttendance(
   return resolveScheduleForDate(employee, workDate, client);
 }
 
+/* ---------------------- Schedule & attendance automation ------------------ */
+
+const SCHEDULE_LOOKAHEAD_DAYS = 62;
+const AUTO_CLOCK_OUT_GRACE_MS = 60_000;
+
+function dateKey(value: unknown): string {
+  return String(value ?? "").slice(0, 10);
+}
+
+function isEmployeeEligibleOnDate(employee: HrmEmployeeRecord, date: string): boolean {
+  const joined = employee.joined_at ? dateKey(employee.joined_at) : null;
+  if (joined && date < joined) return false;
+  const terminated = employee.termination_date ? dateKey(employee.termination_date) : null;
+  if (terminated && date > terminated) return false;
+  return true;
+}
+
+async function collectFullDayApprovedLeaveDates(
+  employeeId: string,
+  from: string,
+  to: string,
+  client?: PoolClient,
+): Promise<Set<string>> {
+  const leaves = await HrmWorkforceModel.listApprovedLeavesForEmployeeInRange(
+    employeeId,
+    from,
+    to,
+    client,
+  );
+  const dates = new Set<string>();
+  for (const leave of leaves) {
+    // Partial-day (half-day) approved leave does not remove the working day;
+    // the employee is still expected to attend for part of the day.
+    if (leave.is_partial_day) continue;
+    const start = dateKey(leave.start_date);
+    const end = dateKey(leave.end_date);
+    const clippedStart = start < from ? from : start;
+    const clippedEnd = end > to ? to : end;
+    if (clippedStart > clippedEnd) continue;
+    for (const date of eachDate(clippedStart, clippedEnd)) dates.add(date);
+  }
+  return dates;
+}
+
+/**
+ * Materialise only what is actually due for one employee:
+ *  - today's applicable schedule record (if today is a working day), and
+ *  - once today's scheduled window has ended (or today is a non-working day /
+ *    full-day leave / explicit exception), the single next applicable working
+ *    date's record.
+ * Future dates beyond that one record are never auto-created. Existing rows of
+ * any status (history, manual roster entries, cancelled/swapped exceptions) are
+ * never modified or deleted, and inserts are idempotent via the database unique
+ * partial index.
+ */
+async function ensureScheduleRecordsWithClient(
+  client: PoolClient,
+  employee: HrmEmployeeRecord,
+  now: Date,
+): Promise<{ createdDates: string[] }> {
+  if (employee.status === "terminated") return { createdDates: [] };
+  const today = todayDhaka(now);
+  const searchEnd = addDays(today, SCHEDULE_LOOKAHEAD_DAYS);
+  const calendar = await resolveScheduleCalendar(employee, today, searchEnd, client);
+  const fullDayLeaveDates = await collectFullDayApprovedLeaveDates(
+    employee.id,
+    today,
+    searchEnd,
+    client,
+  );
+  const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
+    employee.id,
+    today,
+    searchEnd,
+    client,
+  );
+  const rowsByDate = new Map<string, ScheduleWithDetails[]>();
+  for (const row of explicitRows) {
+    const key = dateKey(row.work_date);
+    const list = rowsByDate.get(key) ?? [];
+    list.push(row);
+    rowsByDate.set(key, list);
+  }
+
+  const createdDates: string[] = [];
+  const todayRows = rowsByDate.get(today) ?? [];
+  const todayDay = calendar.byDate.get(today) ?? null;
+  const todayEligible =
+    isEmployeeEligibleOnDate(employee, today) && !fullDayLeaveDates.has(today);
+  let todayResolved: ResolvedSchedule | null = null;
+
+  if (todayEligible && todayDay) {
+    if (todayRows.length > 0) {
+      // Explicit rows of any status are exceptions/history and preserved.
+      // Active rows still expose the effective window for "window ended".
+      todayResolved = todayDay.resolved;
+    } else if (todayDay.resolved && !todayDay.explicitStatus) {
+      const resolved = todayDay.resolved;
+      const inserted = await HrmWorkforceModel.insertSchedule(client, {
+        employeeId: employee.id,
+        shiftId: resolved.shiftId,
+        workDate: today,
+        scheduledStart: resolved.scheduledStart,
+        scheduledEnd: resolved.scheduledEnd,
+        createdBy: null,
+      });
+      if (inserted) createdDates.push(today);
+      todayResolved = resolved;
+    }
+  }
+
+  // Before today's scheduled window ends, only today's record may exist.
+  const todayWindowEnded =
+    !todayResolved ||
+    now.getTime() >= new Date(todayResolved.scheduledEnd).getTime();
+  if (!todayWindowEnded) return { createdDates };
+
+  // Materialise exactly one next applicable working date after today.
+  for (const date of eachDate(addDays(today, 1), searchEnd)) {
+    const existingRows = rowsByDate.get(date) ?? [];
+    if (existingRows.length > 0) {
+      // An active/completed row on the next applicable date is already the
+      // record we would create. Cancelled/swapped rows are explicit exceptions
+      // (days off) and are skipped without blocking later applicable dates.
+      if (
+        existingRows.some((row) => row.status === "assigned" || row.status === "completed")
+      ) {
+        break;
+      }
+      continue;
+    }
+    if (!isEmployeeEligibleOnDate(employee, date)) {
+      const joined = employee.joined_at ? dateKey(employee.joined_at) : null;
+      if (joined && date < joined) continue;
+      break;
+    }
+    if (fullDayLeaveDates.has(date)) continue;
+    const day = calendar.byDate.get(date);
+    if (!day || day.isHoliday || !day.resolved) continue;
+    if (day.resolved.scheduleId) break;
+
+    const inserted = await HrmWorkforceModel.insertSchedule(client, {
+      employeeId: employee.id,
+      shiftId: day.resolved.shiftId,
+      workDate: date,
+      scheduledStart: day.resolved.scheduledStart,
+      scheduledEnd: day.resolved.scheduledEnd,
+      createdBy: null,
+    });
+    if (inserted) createdDates.push(date);
+    break;
+  }
+
+  return { createdDates };
+}
+
 export const HrmWorkforceService = {
   /* ------------------------------- Shifts ------------------------------- */
   async listShifts(activeOnly = false) {
     return HrmWorkforceModel.listShifts(activeOnly);
+  },
+
+  /* ------------------------ Server-side automation ---------------------- */
+
+  /**
+   * Materialise today's schedule (if applicable) and, once today's scheduled
+   * window has ended, the single next applicable working day's record.
+   */
+  async ensureScheduleRecordsForEmployee(
+    employee: HrmEmployeeRecord,
+    now: Date = new Date(),
+  ): Promise<{ createdDates: string[] }> {
+    return withTransaction((client) => ensureScheduleRecordsWithClient(client, employee, now));
+  },
+
+  /** Run schedule materialisation for every active employee (idempotent). */
+  async runScheduleGenerationJob(now: Date = new Date()) {
+    const employees = await HrmEmployeeModel.listForScheduleAutomation();
+    const created: Array<{ employee_id: string; dates: string[] }> = [];
+    for (const employee of employees) {
+      try {
+        const result = await withTransaction((client) =>
+          ensureScheduleRecordsWithClient(client, employee, now),
+        );
+        if (result.createdDates.length > 0) {
+          created.push({ employee_id: employee.id, dates: result.createdDates });
+        }
+      } catch (err) {
+        console.error(
+          `[HRM scheduler] schedule generation failed for employee ${employee.id}:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    return {
+      employees_checked: employees.length,
+      records_created: created.reduce((sum, item) => sum + item.dates.length, 0),
+      created,
+    };
+  },
+
+  /**
+   * Server-side automatic clock-out. Any attendance record still open one
+   * minute after its effective scheduled end (custom end when enabled, else
+   * the shift end) is closed at the due timestamp (scheduledEnd + 60s).
+   *
+   * - Only records with a real clock-in are processed; no attendance is
+   *   fabricated for absent employees.
+   * - Metrics are computed from the real clock-in time to the due timestamp,
+   *   so a late arrival or early departure is not turned into a full shift.
+   * - Overtime is forced to zero: auto clock-out never earns overtime credit.
+   * - The database update is guarded by clock_out_at IS NULL, so manual
+   *   clock-outs and concurrent runs can never be overwritten or duplicated.
+   */
+  async runAutoClockOutJob(now: Date = new Date()) {
+    const openRecords = await HrmWorkforceModel.listOpenAttendance();
+    const nowMs = now.getTime();
+    const clockedOutIds: string[] = [];
+    for (const record of openRecords) {
+      try {
+        const employee = await HrmEmployeeModel.findById(record.employee_id);
+        let schedule: ResolvedSchedule | null = null;
+        if (employee) {
+          schedule = await resolveScheduleForDate(
+            employee,
+            dateKey(record.work_date),
+          );
+        }
+        let metricsSchedule = asMetricsSchedule(schedule);
+        let scheduledEnd: string | null = schedule?.scheduledEnd ?? null;
+        if (!metricsSchedule && record.schedule_id) {
+          const row = await HrmWorkforceModel.findScheduleById(record.schedule_id);
+          if (row) {
+            metricsSchedule = asMetricsSchedule(row);
+            scheduledEnd = row.scheduled_end;
+          }
+        }
+        if (!scheduledEnd || !metricsSchedule) continue;
+
+        const scheduledEndMs = new Date(scheduledEnd).getTime();
+        if (!Number.isFinite(scheduledEndMs)) continue;
+        const clockInMs = new Date(record.clock_in_at).getTime();
+        if (!Number.isFinite(clockInMs)) continue;
+
+        let dueMs = scheduledEndMs + AUTO_CLOCK_OUT_GRACE_MS;
+        // Edge case: a clock-in recorded after the scheduled end + grace is
+        // closed one minute after that clock-in instead of instantly.
+        if (dueMs <= clockInMs) dueMs = clockInMs + AUTO_CLOCK_OUT_GRACE_MS;
+        if (nowMs < dueMs) continue;
+
+        const clockOutAt = new Date(dueMs).toISOString();
+        const computed = computeAttendanceMetrics({
+          clockInAt: record.clock_in_at,
+          clockOutAt,
+          schedule: metricsSchedule,
+        });
+        if (new Date(clockOutAt).getTime() <= clockInMs) continue;
+
+        await withTransaction(async (client) => {
+          const updated = await HrmWorkforceModel.autoClockOutAttendance(client, record.id, {
+            clockOutAt,
+            status: computed.status,
+            lateMinutes: computed.lateMinutes,
+            earlyLeaveMinutes: computed.earlyLeaveMinutes,
+            // Auto clock-out must not credit overtime (including the 60s
+            // grace beyond scheduled end or a delayed scheduler tick).
+            overtimeMinutes: 0,
+            workedMinutes: computed.workedMinutes,
+            lateSeconds: computed.lateSeconds,
+            earlyLeaveSeconds: computed.earlyLeaveSeconds,
+            overtimeSeconds: 0,
+            workedSeconds: computed.workedSeconds,
+          });
+          if (!updated) return;
+          await HrmAuditService.record(
+            {
+              actorUserId: null,
+              actorEmployeeId: record.employee_id,
+              actorName: "System (auto clock-out)",
+              action: "attendance.auto_clock_out",
+              entityType: "attendance",
+              entityId: record.id,
+              oldValues: record,
+              newValues: updated,
+              metadata: {
+                scheduled_end: scheduledEnd,
+                auto_clock_out_due_at: new Date(scheduledEndMs + AUTO_CLOCK_OUT_GRACE_MS).toISOString(),
+                clock_out_recorded_at: clockOutAt,
+                schedule_source: schedule?.source ?? "explicit",
+                overtime_credited: false,
+              },
+            },
+            client,
+          );
+          clockedOutIds.push(record.id);
+        });
+      } catch (err) {
+        console.error(
+          `[HRM scheduler] auto clock-out failed for attendance ${record.id}:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    return { open_checked: openRecords.length, auto_clocked_out: clockedOutIds.length, ids: clockedOutIds };
+  },
+
+  /** One automation tick: schedule materialisation + auto clock-out. */
+  async runAutomationTick(now: Date = new Date()) {
+    const scheduleResult = await this.runScheduleGenerationJob(now);
+    const clockOutResult = await this.runAutoClockOutJob(now);
+    return { schedules: scheduleResult, auto_clock_out: clockOutResult };
   },
 
   async createShift(input: CreateShiftInput, actor: Actor) {
@@ -355,10 +705,15 @@ export const HrmWorkforceService = {
     page: number;
     limit: number;
   }) {
-    // The admin roster/schedule page lists only persisted schedule records
-    // (history and manually scheduled shifts). Recurring weekly patterns are
-    // still resolved on demand for employees (self schedule, exchange), but
-    // projected future dates are never mixed into this records list.
+    // Materialise only today's / the next applicable record before listing,
+    // then return persisted records only. Projected future dates are never
+    // mixed into this records list.
+    if (filters.employee_id) {
+      const employee = await HrmEmployeeModel.findById(filters.employee_id);
+      if (employee) await this.ensureScheduleRecordsForEmployee(employee);
+    } else {
+      await this.runScheduleGenerationJob();
+    }
     const { schedules, total } = await HrmWorkforceModel.listSchedules({
       from: filters.from,
       to: filters.to,
@@ -384,14 +739,22 @@ export const HrmWorkforceService = {
       if (employee.status === "terminated") {
         throw new AppError("Cannot schedule a terminated employee.", 400);
       }
-      const shift = await HrmWorkforceModel.findShiftById(input.shift_id, client);
-      if (!shift) throw new AppError("Shift not found.", 404);
-      if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+      let shift: ShiftRecord | null = null;
+      if (input.shift_id) {
+        shift = await HrmWorkforceModel.findShiftById(input.shift_id, client);
+        if (!shift) throw new AppError("Shift not found.", 404);
+        if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+      }
 
-      const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, input.work_date);
+      const { scheduledStart, scheduledEnd, shiftId } = await resolveScheduleWindowForEmployee(
+        client,
+        employee,
+        shift,
+        input.work_date,
+      );
       const inserted = await HrmWorkforceModel.insertSchedule(client, {
         employeeId: input.employee_id,
-        shiftId: shift.id,
+        shiftId,
         workDate: input.work_date,
         scheduledStart,
         scheduledEnd,
@@ -418,9 +781,12 @@ export const HrmWorkforceService = {
 
   async bulkSchedule(input: BulkScheduleInput, actor: Actor) {
     const result = await withTransaction(async (client) => {
-      const shift = await HrmWorkforceModel.findShiftById(input.shift_id, client);
-      if (!shift) throw new AppError("Shift not found.", 404);
-      if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+      let shift: ShiftRecord | null = null;
+      if (input.shift_id) {
+        shift = await HrmWorkforceModel.findShiftById(input.shift_id, client);
+        if (!shift) throw new AppError("Shift not found.", 404);
+        if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+      }
 
       const uniqueDates = Array.from(new Set(input.work_dates)).sort();
       const uniqueEmployees = Array.from(new Set(input.employee_ids));
@@ -435,10 +801,15 @@ export const HrmWorkforceService = {
           throw new AppError(`Employee ${employeeId} is terminated and cannot be scheduled.`, 400);
         }
         for (const workDate of uniqueDates) {
-          const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, workDate);
+          const { scheduledStart, scheduledEnd, shiftId } = await resolveScheduleWindowForEmployee(
+            client,
+            employee,
+            shift,
+            workDate,
+          );
           const inserted = await HrmWorkforceModel.insertSchedule(client, {
             employeeId,
-            shiftId: shift.id,
+            shiftId,
             workDate,
             scheduledStart,
             scheduledEnd,
@@ -462,7 +833,7 @@ export const HrmWorkforceService = {
           newValues: {
             employee_ids: uniqueEmployees,
             work_dates: uniqueDates,
-            shift_id: shift.id,
+            shift_id: shift?.id ?? null,
             created: createdCount,
             skipped,
           },
@@ -481,17 +852,23 @@ export const HrmWorkforceService = {
       if (existing.status !== "assigned") {
         throw new AppError("Only active assigned shifts can be edited.", 400);
       }
-      const shiftId = input.shift_id ?? existing.shift_id;
-      const workDate = input.work_date ?? existing.work_date;
-      const shift = await HrmWorkforceModel.findShiftById(shiftId, client);
-      if (!shift) throw new AppError("Shift not found.", 404);
-      if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
-      const { scheduledStart, scheduledEnd } = computeScheduleWindow(shift, workDate);
+      const shiftId = input.shift_id !== undefined ? input.shift_id : existing.shift_id;
+      const workDate = input.work_date ?? String(existing.work_date).slice(0, 10);
+      const employee = await HrmEmployeeModel.findById(existing.employee_id, client);
+      if (!employee) throw new AppError("Employee not found.", 404);
+      let shift: ShiftRecord | null = null;
+      if (shiftId) {
+        shift = await HrmWorkforceModel.findShiftById(shiftId, client);
+        if (!shift) throw new AppError("Shift not found.", 404);
+        if (!shift.is_active) throw new AppError("Selected shift is inactive.", 400);
+      }
+      const { scheduledStart, scheduledEnd, shiftId: effectiveShiftId } =
+        await resolveScheduleWindowForEmployee(client, employee, shift, workDate);
 
       let updated;
       try {
         updated = await HrmWorkforceModel.updateSchedule(client, id, {
-          shiftId,
+          shiftId: effectiveShiftId,
           workDate,
           scheduledStart,
           scheduledEnd,
@@ -759,10 +1136,11 @@ export const HrmWorkforceService = {
         throw new AppError("You have already clocked in for this shift.", 409);
       }
 
-      // Materialise a concrete roster row for virtual weekly-pattern shifts so
-      // attendance, admin roster and reports share the same schedule row.
+      // Materialise a concrete roster row for virtual weekly-pattern shifts
+      // (including custom-only schedules where shiftId is null) so attendance,
+      // admin roster and reports share the same schedule row.
       let scheduleId = schedule.scheduleId;
-      if (!scheduleId && schedule.shiftId) {
+      if (!scheduleId && schedule.source === "weekly_pattern") {
         const inserted = await HrmWorkforceModel.insertSchedule(client, {
           employeeId: employee.id,
           shiftId: schedule.shiftId,

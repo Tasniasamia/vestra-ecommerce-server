@@ -35,6 +35,7 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
   HRM_SHIFT_TOKEN_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
+  HRM_PAYOUT_TOKEN_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
 });
 
 const parsed = envSchema.safeParse(process.env);

@@ -51,7 +51,6 @@ import {
   replacePermissionsBodySchema,
   salaryRevisionBodySchema,
   selfAttendanceActionBodySchema,
-  settlePayoutBodySchema,
   shiftExchangeTokenRespondBodySchema,
   tokenParamSchema,
   updateAttendanceBodySchema,
@@ -85,6 +84,23 @@ router.post(
     body: shiftExchangeTokenRespondBodySchema,
   }),
   HrmController.respondShiftToken,
+);
+
+/* --------------------- Secure cash payout token response ------------------ */
+router.get(
+  "/payout-tokens/:token",
+  validateRequest({ params: tokenParamSchema }),
+  HrmController.previewPayoutToken,
+);
+router.post(
+  "/payout-tokens/:token/confirm",
+  validateRequest({ params: tokenParamSchema }),
+  HrmController.confirmPayoutToken,
+);
+router.post(
+  "/payout-tokens/:token/cancel",
+  validateRequest({ params: tokenParamSchema }),
+  HrmController.cancelPayoutToken,
 );
 
 /* ------------------------- Admin / HR staff routes ------------------------ */
@@ -504,7 +520,7 @@ router.delete(
   HrmController.deletePayrollAdjustment,
 );
 
-/* Payouts (provider-independent, manual recording) */
+/* Payouts: Stripe Checkout (gateway-verified) and Cash (employee-confirmed) */
 router.get(
   "/payouts/providers",
   requirePermission("hrm_payments", "view"),
@@ -529,10 +545,10 @@ router.post(
   HrmController.createPayout,
 );
 router.post(
-  "/payouts/:id/settle",
+  "/payouts/:id/verify",
   requirePermission("hrm_payments", "update"),
-  validateRequest({ params: idParamSchema, body: settlePayoutBodySchema }),
-  HrmController.settlePayout,
+  validateRequest({ params: idParamSchema }),
+  HrmController.verifyPayout,
 );
 router.post(
   "/payouts/:id/cancel",

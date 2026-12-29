@@ -20,6 +20,7 @@ import couponRoutes from "./coupon.routes";
 import orderRoutes from "./order.routes";
 import paymentRoutes from "./payment.routes";
 import hrmRoutes from "./hrm.routes";
+import salesmanRoutes, { adminSalesmanRouter } from "./salesman.routes";
 
 const router = Router();
 
@@ -52,6 +53,8 @@ router.use("/coupons", couponRoutes);
 router.use("/orders", orderRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/hrm", hrmRoutes);
+router.use("/salesman", salesmanRoutes);
+router.use("/admin/salesmen", adminSalesmanRouter);
 router.use("/payment-methods", paymentMethodRoutes);
 router.use("/settings", siteSettingsRoutes);
 router.use("/categories", categoryRoutes);

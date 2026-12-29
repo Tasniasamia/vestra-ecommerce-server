@@ -57,6 +57,7 @@ export interface PayrollEligibleEmployee {
   schedule_end_time: string | null;
   schedule_break_minutes: number | null;
   schedule_crosses_midnight: boolean | null;
+  schedule_custom_enabled: boolean;
   shift_id: string | null;
   shift_name: string | null;
   shift_start_time: string | null;
@@ -236,6 +237,29 @@ export const HrmEmployeeModel = {
     return rows;
   },
 
+  /**
+   * Employees eligible for automatic schedule-record materialisation. Includes
+   * only active/on-leave staff who either have a shift template assigned or
+   * explicitly enabled custom schedule times.
+   */
+  async listForScheduleAutomation(): Promise<HrmEmployeeRecord[]> {
+    const { rows } = await query<HrmEmployeeRecord>(
+      `SELECT e.*
+       FROM employees e
+       JOIN users u ON u.id = e.user_id
+       WHERE e.status <> 'terminated'
+         AND u.is_active = TRUE
+         AND (
+           e.assigned_shift_id IS NOT NULL
+           OR (e.schedule_custom_enabled = TRUE
+               AND e.schedule_start_time IS NOT NULL
+               AND e.schedule_end_time IS NOT NULL)
+         )
+       ORDER BY e.created_at ASC`,
+    );
+    return rows;
+  },
+
   async generateEmployeeCode(client: Pick<PoolClient, "query">): Promise<string> {
     for (let i = 0; i < 8; i++) {
       const code = `EMP-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
@@ -269,6 +293,7 @@ export const HrmEmployeeModel = {
       scheduleEndTime?: string | null;
       scheduleBreakMinutes?: number | null;
       scheduleCrossesMidnight?: boolean | null;
+      scheduleCustomEnabled?: boolean;
       createdBy?: string | null;
     },
   ): Promise<HrmEmployeeRecord> {
@@ -277,9 +302,10 @@ export const HrmEmployeeModel = {
          (user_id, employee_code, department, designation, salary, joined_at, status,
           termination_date, manager_id, employment_type, work_location, present_address,
           assigned_shift_id, working_days, schedule_start_time, schedule_end_time,
-          schedule_break_minutes, schedule_crosses_midnight, created_by, updated_by)
+          schedule_break_minutes, schedule_crosses_midnight, schedule_custom_enabled,
+          created_by, updated_by)
        VALUES ($1,$2,$3,$4,$5,COALESCE($6::date, (NOW() AT TIME ZONE 'Asia/Dhaka')::date),$7,$8,$9,$10,$11,$12,
-               $13,$14,$15::time,$16::time,$17,$18,$19,$19)
+               $13,$14,$15::time,$16::time,$17,$18,$19,$20,$20)
        RETURNING *`,
       [
         input.userId,
@@ -300,6 +326,7 @@ export const HrmEmployeeModel = {
         input.scheduleEndTime ?? null,
         input.scheduleBreakMinutes ?? null,
         input.scheduleCrossesMidnight ?? null,
+        input.scheduleCustomEnabled ?? false,
         input.createdBy ?? null,
       ],
     );
@@ -326,6 +353,7 @@ export const HrmEmployeeModel = {
       scheduleEndTime?: string | null;
       scheduleBreakMinutes?: number | null;
       scheduleCrossesMidnight?: boolean | null;
+      scheduleCustomEnabled?: boolean;
       salary?: number;
       updatedBy?: string | null;
     },
@@ -353,6 +381,7 @@ export const HrmEmployeeModel = {
     if (input.scheduleEndTime !== undefined) add("schedule_end_time", input.scheduleEndTime);
     if (input.scheduleBreakMinutes !== undefined) add("schedule_break_minutes", input.scheduleBreakMinutes);
     if (input.scheduleCrossesMidnight !== undefined) add("schedule_crosses_midnight", input.scheduleCrossesMidnight);
+    if (input.scheduleCustomEnabled !== undefined) add("schedule_custom_enabled", input.scheduleCustomEnabled);
     if (input.salary !== undefined) add("salary", input.salary);
     if (input.updatedBy !== undefined) add("updated_by", input.updatedBy);
     sets.push("updated_at = NOW()");
@@ -429,7 +458,7 @@ export const HrmEmployeeModel = {
               e.department, e.designation, e.joined_at, e.termination_date, e.status,
               e.employment_type, e.assigned_shift_id, e.working_days,
               e.schedule_start_time, e.schedule_end_time, e.schedule_break_minutes,
-              e.schedule_crosses_midnight,
+              e.schedule_crosses_midnight, e.schedule_custom_enabled,
               sh.id AS shift_id, sh.name AS shift_name, sh.start_time AS shift_start_time,
               sh.end_time AS shift_end_time, sh.crosses_midnight AS shift_crosses_midnight,
               sh.break_minutes AS shift_break_minutes,

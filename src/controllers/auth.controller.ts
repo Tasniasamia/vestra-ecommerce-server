@@ -1,6 +1,8 @@
 import type { Request, Response } from "express";
 import crypto from "crypto";
 import { env } from "../config/env";
+import { withTransaction } from "../config/db";
+import { SalesmanModel } from "../models/salesman.model";
 import { UserModel, toSafeUser } from "../models/user.model";
 import { OtpModel } from "../models/otp.model";
 import { TokenModel } from "../models/token.model";
@@ -47,7 +49,7 @@ async function getOtpCooldownRemainingSeconds(email: string, purpose: OtpPurpose
   return remaining > 0 ? remaining : 0;
 }
 
-async function issueAndSendOtp(
+export async function issueAndSendOtp(
   user: UserRecord,
   purpose: OtpPurpose,
   options: { enforceCooldown?: boolean } = {},
@@ -183,6 +185,18 @@ export const AuthController = {
       throw new AppError("An account with this email already exists.", 409);
     }
 
+    // Resolve the referring salesman before creating the account. Existing
+    // customers never receive a new attribution; only brand-new registrations
+    // are eligible, and the attribution is only counted after email verification.
+    const referralCode = body.referral_code?.trim();
+    let referringSalesman: Awaited<ReturnType<typeof SalesmanModel.findSalesmanByReferralCode>> = null;
+    if (referralCode && !existing) {
+      referringSalesman = await SalesmanModel.findSalesmanByReferralCode(referralCode);
+      if (!referringSalesman) {
+        throw new AppError("Invalid or inactive referral code.", 400);
+      }
+    }
+
     let user: UserRecord;
     if (existing && !existing.is_verified) {
       const remaining = await getOtpCooldownRemainingSeconds(existing.email, "register");
@@ -202,11 +216,26 @@ export const AuthController = {
       user = updated ?? existing;
     } else {
       const passwordHash = await hashPassword(body.password);
-      user = await UserModel.create({
-        fullName: body.full_name,
-        email: body.email,
-        passwordHash,
-        phone: body.phone,
+      const salesman = referringSalesman;
+      user = await withTransaction(async (client) => {
+        const created = await UserModel.create(
+          {
+            fullName: body.full_name,
+            email: body.email,
+            passwordHash,
+            phone: body.phone,
+          },
+          client,
+        );
+        if (salesman) {
+          await SalesmanModel.createPendingAttribution(client, {
+            customerUserId: created.id,
+            salesmanEmployeeId: salesman.id,
+            method: "referral_link",
+            referralCode: salesman.salesman_referral_code,
+          });
+        }
+        return created;
       });
     }
 
@@ -220,6 +249,7 @@ export const AuthController = {
         requiresVerification: true,
         expiresInMinutes: env.OTP_EXPIRES_MINUTES,
         resendCooldownSeconds: env.OTP_RESEND_COOLDOWN_SECONDS,
+        referral_applied: Boolean(referringSalesman && !existing),
       },
     });
   }),
@@ -247,6 +277,9 @@ export const AuthController = {
 
     const otpRecord = await validateOtpOrThrow(email, otp, "register", { consume: true });
     const user = await UserModel.markVerified(otpRecord.user_id);
+    // A referral attribution only becomes effective once the customer verifies
+    // their email; pending rows never count in performance metrics.
+    await SalesmanModel.markAttributionVerified(undefined, user.id);
 
     return res.status(200).json({
       success: true,

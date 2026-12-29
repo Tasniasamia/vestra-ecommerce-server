@@ -21,6 +21,31 @@ import { SiteSettingsModel } from "./models/site-settings.model";
 import { TranslationModel } from "./models/translation.model";
 import { UserModel } from "./models/user.model";
 import { HrmSchema } from "./models/hrm/schema.model";
+import { SalesmanModel } from "./models/salesman.model";
+import { HrmWorkforceService } from "./services/hrm/workforce.service";
+
+const HRM_AUTOMATION_INTERVAL_MS = 30_000;
+let hrmAutomationRunning = false;
+
+async function runHrmAutomationTick(): Promise<void> {
+  if (hrmAutomationRunning) return;
+  hrmAutomationRunning = true;
+  try {
+    const result = await HrmWorkforceService.runAutomationTick();
+    if (result.schedules.records_created > 0 || result.auto_clock_out.auto_clocked_out > 0) {
+      console.log(
+        `[HRM automation] schedules created=${result.schedules.records_created}, auto-clocked-out=${result.auto_clock_out.auto_clocked_out}`,
+      );
+    }
+  } catch (err) {
+    console.error(
+      "[HRM automation] tick failed:",
+      err instanceof Error ? err.message : err,
+    );
+  } finally {
+    hrmAutomationRunning = false;
+  }
+}
 
 async function start() {
   try {
@@ -50,8 +75,16 @@ async function start() {
     await ImageComplianceModel.ensureTable();
     await HrmSchema.ensureTables();
     await HrmSchema.seedDefaults();
+    await SalesmanModel.ensureTables();
     app.listen(env.PORT, () => {
       console.log(`VESTRA API running on http://localhost:${env.PORT}/api/v1`);
+      // Server-side HRM automation: materialise only the due schedule record(s)
+      // and auto clock-out open attendance one minute after effective shift end.
+      void runHrmAutomationTick();
+      const timer = setInterval(() => {
+        void runHrmAutomationTick();
+      }, HRM_AUTOMATION_INTERVAL_MS);
+      timer.unref?.();
     });
   } catch (err) {
     console.error("Failed to start server:", err);

@@ -2,13 +2,16 @@ import type { Request, Response } from "express";
 import { z } from "zod";
 import { CartModel } from "../models/cart.model";
 import { CouponModel } from "../models/coupon.model";
-import { OrderModel } from "../models/order.model";
+import { OrderModel, type OrderActor, type OrderRecord } from "../models/order.model";
 import { PaymentMethodModel } from "../models/payment-method.model";
+import { PermissionModel } from "../models/permission.model";
 import { PaymentService } from "../services/payment/payment.service";
 import { UserModel } from "../models/user.model";
 import { AppError } from "../utils/AppError";
 import { asyncHandler } from "../utils/asyncHandler";
 import {
+  assignOrderSchema,
+  confirmOrderSchema,
   listOrderQuerySchema,
   updateOrderStatusSchema,
 } from "../validators/order.validator";
@@ -29,8 +32,54 @@ const checkoutSchema = z.object({
   coupon_code: z.string().trim().max(40).optional().default(""),
 });
 
+function getOrderActor(req: Request): OrderActor {
+  const user = req.user;
+  if (!user) throw new AppError("Authentication required.", 401);
+  return {
+    userId: user.sub,
+    employeeId: req.hrmEmployee?.id ?? null,
+    isAdmin: user.role === "admin",
+  };
+}
+
+function assertSalesmanActor(req: Request): OrderActor {
+  const actor = getOrderActor(req);
+  if (actor.isAdmin) return actor;
+  if (!req.hrmEmployee) {
+    throw new AppError("No employee profile is linked to this account.", 403);
+  }
+  if (req.hrmEmployee.status === "terminated") {
+    throw new AppError("This employee profile is terminated.", 403);
+  }
+  if (!req.hrmEmployee.is_salesman) {
+    throw new AppError("Salesman responsibility is required for this action.", 403);
+  }
+  return actor;
+}
+
+/**
+ * Whether the caller may see a specific order: admins see all, customers see
+ * their own orders, and staff need the `orders.view` permission and may only
+ * see orders assigned to / confirmed by them or the unassigned pending queue.
+ */
+async function isOrderVisibleToActor(order: OrderRecord, req: Request): Promise<boolean> {
+  if (req.user?.role === "admin") return true;
+  if (order.user_id === req.user?.sub) return true;
+  const employee = req.hrmEmployee;
+  if (!employee || employee.status === "terminated") return false;
+  const canViewOrders = await PermissionModel.hasPermission(req.user!.sub, "orders", "view");
+  if (!canViewOrders) return false;
+  if (
+    order.assigned_salesman_employee_id === employee.id ||
+    order.confirmed_by_employee_id === employee.id
+  ) {
+    return true;
+  }
+  return order.assigned_salesman_employee_id === null && order.status === "pending";
+}
+
 export const OrderController = {
-  /** Create order from current cart + selected payment method. */
+  /** Create order from current cart + selected payment method. Every new order starts Pending. */
   checkout: asyncHandler(async (req: Request, res: Response) => {
     const userId = req.user!.sub;
     const body = checkoutSchema.parse(req.body);
@@ -46,7 +95,6 @@ export const OrderController = {
     const user = await UserModel.findById(userId);
     if (!user) throw new AppError("User not found.", 404);
 
-    
     let discount = 0;
     let couponCode = (body.coupon_code || "").trim();
     let couponId: number | null = null;
@@ -90,7 +138,7 @@ export const OrderController = {
       notes: body.notes,
     });
 
-    // COD → order placed; payment stays pending until the order is delivered.
+    // COD → order Pending; payment stays pending until the order is delivered.
     if (String(method.code).trim().toLowerCase() === "cod") {
       await PaymentService.recordCodPayment(order);
       await CartModel.clear(userId);
@@ -158,7 +206,7 @@ export const OrderController = {
     }
   }),
 
-  /** Confirm payment success (callback / client confirm for demo gateways). */
+  /** Confirm payment success (callback / client confirm for demo gateways). Status stays Pending. */
   confirmPayment: asyncHandler(async (req: Request, res: Response) => {
     const userId = req.user!.sub;
     const schema = z.object({
@@ -195,7 +243,7 @@ export const OrderController = {
 
     return res.status(200).json({
       success: true,
-      message: "Payment confirmed.",
+      message: "Payment confirmed. Order remains Pending until a salesman confirms it.",
       data: { order: paid },
     });
   }),
@@ -212,28 +260,48 @@ export const OrderController = {
         ? await OrderModel.findById(Number(idOrNumber), true)
         : await OrderModel.findByOrderNumber(idOrNumber);
     if (!order) throw new AppError("Order not found.", 404);
-    if (order.user_id !== req.user!.sub && req.user!.role !== "admin") {
+    if (!(await isOrderVisibleToActor(order, req))) {
       throw new AppError("Order not found.", 404);
     }
-    if (!order.items) order = await OrderModel.findById(order.id, true);
-    return res.status(200).json({ success: true, data: { order } });
+    const orderId = order.id;
+    const [status_history, assignment_history] = await Promise.all([
+      OrderModel.listStatusHistory(orderId),
+      OrderModel.listAssignmentHistory(orderId),
+    ]);
+    const fullOrder = order.items ? order : (await OrderModel.findById(orderId, true)) ?? order;
+    return res.status(200).json({
+      success: true,
+      data: { order: fullOrder, status_history, assignment_history },
+    });
   }),
 
-  /** Admin: all customer orders with search, filters and pagination. */
+  /** Staff orders list. Admins see all; employees are scoped to their own/queue orders. */
   adminList: asyncHandler(async (req: Request, res: Response) => {
     const query = listOrderQuerySchema.parse(req.query);
+    const isAdmin = req.user!.role === "admin";
+    let scopeEmployeeId: string | undefined;
+    if (!isAdmin) {
+      if (!req.hrmEmployee || req.hrmEmployee.status === "terminated") {
+        throw new AppError("No active employee profile is linked to this account.", 403);
+      }
+      scopeEmployeeId = req.hrmEmployee.id;
+    }
     const { items, total } = await OrderModel.listAll({
       search: query.search || undefined,
       status: query.status,
       paymentStatus: query.payment_status,
       paymentMethod: query.payment_method,
       userId: query.user_id,
+      assignedSalesman: query.salesman_id,
+      unassignedOnly: query.unassigned,
+      scopeEmployeeId,
       fromDate: query.from_date,
       toDate: query.to_date,
       page: query.page,
       limit: query.limit,
       sortBy: query.sort_by,
       sortDir: query.sort_dir,
+      includeItems: query.include_items,
     });
 
     return res.status(200).json({
@@ -251,7 +319,51 @@ export const OrderController = {
     });
   }),
 
-  /** Admin: update an order's fulfillment status (shipped / delivered / cancelled). */
+  /** Admin (or an assigned/queue salesman): confirm a Pending order. */
+  adminConfirm: asyncHandler(async (req: Request, res: Response) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const body = confirmOrderSchema.parse(req.body ?? {});
+    const existing = await OrderModel.findById(id);
+    if (!existing) throw new AppError("Order not found.", 404);
+
+    const actor = assertSalesmanActor(req);
+    if (!actor.isAdmin) {
+      // Re-verify permission so a salesman without orders.update cannot confirm.
+      const allowed = await PermissionModel.hasPermission(actor.userId, "orders", "update");
+      if (!allowed) {
+        throw new AppError("Forbidden: missing 'update' permission for 'orders'.", 403);
+      }
+    }
+    const result = await OrderModel.confirmOrder(id, actor, body.note);
+    return res.status(200).json({
+      success: true,
+      message: "Order confirmed.",
+      data: { order: result.order },
+    });
+  }),
+
+  /** Admin: assign or reassign an order to a designated salesman. */
+  adminAssign: asyncHandler(async (req: Request, res: Response) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const body = assignOrderSchema.parse(req.body);
+    const { order, changed } = await OrderModel.assignSalesman(
+      id,
+      body.salesman_employee_id,
+      req.user!.sub,
+      body.note,
+    );
+    return res.status(200).json({
+      success: true,
+      message: changed
+        ? body.salesman_employee_id
+          ? "Order assigned to salesman."
+          : "Salesman unassigned from order."
+        : "Order assignment unchanged.",
+      data: { order },
+    });
+  }),
+
+  /** Staff: update fulfillment status (confirmed → shipped → delivered / cancel from pending/confirmed). */
   adminUpdateStatus: asyncHandler(async (req: Request, res: Response) => {
     const id = z.coerce.number().int().positive().parse(req.params.id);
     const body = updateOrderStatusSchema.parse(req.body);
@@ -260,11 +372,14 @@ export const OrderController = {
     if (!existing) throw new AppError("Order not found.", 404);
     const isCod = String(existing.payment_method_code || "").trim().toLowerCase() === "cod";
 
-    if (existing.status === "delivered") {
+    if (existing.status === "delivered" && body.status !== "delivered") {
       throw new AppError("Delivered orders cannot be updated.", 400);
     }
     if (existing.status === "cancelled" && body.status !== "cancelled") {
       throw new AppError("Cancelled orders cannot be updated.", 400);
+    }
+    if (existing.status === "pending" && body.status !== "cancelled") {
+      throw new AppError("Order must be confirmed before it can be shipped or delivered.", 400);
     }
     if (body.status === "shipped" && !isCod && existing.payment_status !== "success") {
       throw new AppError("Only paid orders can be marked as shipped.", 400);
@@ -275,17 +390,15 @@ export const OrderController = {
     if (body.status === "cancelled" && existing.status === "shipped") {
       throw new AppError("Shipped orders cannot be cancelled.", 400);
     }
-    if (existing.status === body.status) {
-      const order = await OrderModel.findById(id, true);
-      return res.status(200).json({
-        success: true,
-        message: "Order status unchanged",
-        data: { order },
-      });
-    }
 
-    const updated = await OrderModel.updateStatus(id, body.status, body.note);
-    if (updated) {
+    const actor = getOrderActor(req);
+    const { order: updated, changed } = await OrderModel.updateStatus(
+      id,
+      body.status,
+      body.note,
+      actor,
+    );
+    if (updated && changed) {
       try {
         await PaymentService.syncOrderPayment(updated);
       } catch (syncErr) {
@@ -295,8 +408,9 @@ export const OrderController = {
     const order = updated ? await OrderModel.findById(id, true) : null;
     return res.status(200).json({
       success: true,
-      message:
-        body.status === "delivered" && isCod
+      message: !changed
+        ? "Order status unchanged"
+        : body.status === "delivered" && isCod
           ? "Order delivered and Cash on Delivery payment marked as paid"
           : "Order status updated",
       data: { order },

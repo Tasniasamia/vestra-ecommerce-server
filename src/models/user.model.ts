@@ -1,4 +1,5 @@
-import { query } from "../config/db";
+import type { PoolClient } from "pg";
+import { query, runQuery } from "../config/db";
 import { AppError } from "../utils/AppError";
 import type { SafeUser, UserRecord, UserRole } from "../types";
 
@@ -46,14 +47,18 @@ export const UserModel = {
     return rows[0] ?? null;
   },
 
-  async create(input: {
-    fullName: string;
-    email: string;
-    passwordHash: string;
-    phone?: string;
-    role?: UserRole;
-  }): Promise<UserRecord> {
-    const { rows } = await query<UserRecord>(
+  async create(
+    input: {
+      fullName: string;
+      email: string;
+      passwordHash: string;
+      phone?: string;
+      role?: UserRole;
+    },
+    client?: PoolClient,
+  ): Promise<UserRecord> {
+    const { rows } = await runQuery<UserRecord>(
+      client,
       `INSERT INTO users (full_name, email, password_hash, phone, role)
        VALUES ($1, LOWER($2), $3, $4, $5)
        RETURNING *`,
@@ -62,8 +67,9 @@ export const UserModel = {
     return rows[0];
   },
 
-  async markVerified(userId: string): Promise<UserRecord> {
-    const { rows } = await query<UserRecord>(
+  async markVerified(userId: string, client?: PoolClient): Promise<UserRecord> {
+    const { rows } = await runQuery<UserRecord>(
+      client,
       `UPDATE users
        SET is_verified = TRUE, updated_at = NOW()
        WHERE id = $1

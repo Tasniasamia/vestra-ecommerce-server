@@ -30,6 +30,8 @@ export interface EffectiveShiftConfig {
   timeOverridden: boolean;
   graceLateMinutes: number;
   graceEarlyMinutes: number;
+  /** Whether the employee opted into custom schedule times/break. */
+  customEnabled: boolean;
   /** Net scheduled working minutes per day = shift span - configured break. */
   dailyWorkingMinutes: number | null;
   source: "employee_override" | "assigned_shift" | "custom" | "none";
@@ -52,6 +54,7 @@ export interface WorkConfigSourceRow {
   schedule_end_time?: string | null;
   schedule_break_minutes?: number | null;
   schedule_crosses_midnight?: boolean | null;
+  schedule_custom_enabled?: boolean | null;
   // Joined shift fields (aliases used in payroll queries)
   shift_id?: string | null;
   shift_name?: string | null;
@@ -120,8 +123,14 @@ function normalizeWorkingDays(days: unknown): number[] | null {
 export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): EmployeeWorkConfig {
   const workingDays = normalizeWorkingDays(row.working_days);
   const employmentType = row.employment_type || "full_time";
-  const customStartRaw = row.schedule_start_time ? formatTimeForDb(row.schedule_start_time) : null;
-  const customEndRaw = row.schedule_end_time ? formatTimeForDb(row.schedule_end_time) : null;
+  // Custom timings are only honoured when the employee explicitly enabled them.
+  // Disabled rows are treated as if no custom values were stored.
+  const customEnabled = Boolean(row.schedule_custom_enabled);
+  const customStartRaw =
+    customEnabled && row.schedule_start_time ? formatTimeForDb(row.schedule_start_time) : null;
+  const customEndRaw =
+    customEnabled && row.schedule_end_time ? formatTimeForDb(row.schedule_end_time) : null;
+  const hasCustomTimes = Boolean(customStartRaw && customEndRaw);
   const hasShift = Boolean(
     (row.assigned_shift_id || row.shift_id) && row.shift_start_time && row.shift_end_time,
   );
@@ -137,6 +146,7 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
     timeOverridden: false,
     graceLateMinutes: 0,
     graceEarlyMinutes: 0,
+    customEnabled,
     dailyWorkingMinutes: null,
     source: "none",
   };
@@ -144,11 +154,11 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
   if (hasShift) {
     const shiftStart = formatTimeForDb(row.shift_start_time as string);
     const shiftEnd = formatTimeForDb(row.shift_end_time as string);
-    const startTime = customStartRaw ?? shiftStart;
-    const endTime = customEndRaw ?? shiftEnd;
-    const timeOverridden = startTime !== shiftStart || endTime !== shiftEnd;
+    const timeOverridden = customEnabled && hasCustomTimes;
+    const startTime = timeOverridden ? (customStartRaw as string) : shiftStart;
+    const endTime = timeOverridden ? (customEndRaw as string) : shiftEnd;
     let crossesMidnight: boolean;
-    if (row.schedule_crosses_midnight !== null && row.schedule_crosses_midnight !== undefined) {
+    if (customEnabled && row.schedule_crosses_midnight !== null && row.schedule_crosses_midnight !== undefined) {
       crossesMidnight = Boolean(row.schedule_crosses_midnight);
     } else if (timeOverridden) {
       crossesMidnight = timeToMinutes(endTime) <= timeToMinutes(startTime);
@@ -156,7 +166,9 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
       crossesMidnight = Boolean(row.shift_crosses_midnight);
     }
     const breakOverridden =
-      row.schedule_break_minutes !== null && row.schedule_break_minutes !== undefined;
+      customEnabled &&
+      row.schedule_break_minutes !== null &&
+      row.schedule_break_minutes !== undefined;
     const breakMinutes = Math.max(
       0,
       Number(breakOverridden ? row.schedule_break_minutes : (row.shift_break_minutes ?? 0)) || 0,
@@ -181,20 +193,22 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
         timeOverridden,
         graceLateMinutes: Number(row.shift_grace_late_minutes ?? 0) || 0,
         graceEarlyMinutes: Number(row.shift_grace_early_minutes ?? 0) || 0,
+        customEnabled,
         dailyWorkingMinutes: Math.max(1, span - breakMinutes),
         source: timeOverridden || breakOverridden ? "employee_override" : "assigned_shift",
       },
     };
   }
 
-  // No assigned shift template: allow a fully custom schedule when both times are set.
-  if (customStartRaw && customEndRaw) {
+  // No assigned shift template: a fully custom schedule requires the explicit
+  // custom-time opt-in plus both start and end times.
+  if (customEnabled && hasCustomTimes) {
     const crossesMidnight =
       row.schedule_crosses_midnight !== null && row.schedule_crosses_midnight !== undefined
         ? Boolean(row.schedule_crosses_midnight)
-        : timeToMinutes(customEndRaw) <= timeToMinutes(customStartRaw);
+        : timeToMinutes(customEndRaw as string) <= timeToMinutes(customStartRaw as string);
     const breakMinutes = Math.max(0, Number(row.schedule_break_minutes ?? 0) || 0);
-    const span = shiftSpanMinutes(customStartRaw, customEndRaw, crossesMidnight);
+    const span = shiftSpanMinutes(customStartRaw as string, customEndRaw as string, crossesMidnight);
     if (span <= 0) return { employeeId, employmentType, workingDays, shift: empty };
     if (breakMinutes >= span) {
       throw new AppError("Break duration must be shorter than the scheduled shift duration.", 400);
@@ -206,14 +220,15 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
       shift: {
         shiftId: null,
         shiftName: "Custom schedule",
-        startTime: customStartRaw,
-        endTime: customEndRaw,
+        startTime: customStartRaw as string,
+        endTime: customEndRaw as string,
         crossesMidnight,
         breakMinutes,
         breakOverridden: true,
         timeOverridden: true,
         graceLateMinutes: 0,
         graceEarlyMinutes: 0,
+        customEnabled: true,
         dailyWorkingMinutes: Math.max(1, span - breakMinutes),
         source: "custom",
       },
@@ -236,6 +251,7 @@ export function buildWorkConfigFromEmployee(
       schedule_end_time: employee.schedule_end_time,
       schedule_break_minutes: employee.schedule_break_minutes,
       schedule_crosses_midnight: employee.schedule_crosses_midnight,
+      schedule_custom_enabled: employee.schedule_custom_enabled ?? false,
       shift_id: shift?.id ?? null,
       shift_name: shift?.name ?? null,
       shift_start_time: shift?.start_time ?? null,
@@ -264,23 +280,28 @@ function mapExplicitSchedule(
   config: EmployeeWorkConfig,
 ): ResolvedSchedule {
   const usesAssignedShift = Boolean(config.shift.shiftId && row.shift_id === config.shift.shiftId);
+  const isCustomRow = row.shift_id === null;
+  const appliesEmployeeConfig = isCustomRow || usesAssignedShift;
   const workDate = String(row.work_date).slice(0, 10);
   const breakMinutes =
-    usesAssignedShift && config.shift.breakOverridden
+    appliesEmployeeConfig && config.shift.breakOverridden
       ? config.shift.breakMinutes
       : Math.max(0, Number(row.break_minutes) || 0);
-  const crossesMidnight = Boolean(row.crosses_midnight);
+  let crossesMidnight = isCustomRow
+    ? config.shift.crossesMidnight
+    : Boolean(row.crosses_midnight);
   let scheduledStart = row.scheduled_start;
   let scheduledEnd = row.scheduled_end;
   if (
-    usesAssignedShift &&
+    appliesEmployeeConfig &&
     config.shift.timeOverridden &&
     config.shift.startTime &&
     config.shift.endTime
   ) {
-    // The employee has a custom start/end override on their assigned shift.
+    // The employee opted into custom start/end times for their own schedule.
     scheduledStart = dhakaLocalToIso(workDate, config.shift.startTime, false);
     scheduledEnd = dhakaLocalToIso(workDate, config.shift.endTime, config.shift.crossesMidnight);
+    crossesMidnight = config.shift.crossesMidnight;
   }
   return {
     scheduleId: row.id,
@@ -288,13 +309,40 @@ function mapExplicitSchedule(
     workDate,
     scheduledStart,
     scheduledEnd,
-    shiftName: row.shift_name,
+    shiftName: row.shift_name ?? config.shift.shiftName ?? "Custom schedule",
     breakMinutes,
-    graceLateMinutes: Number(row.grace_late_minutes) || 0,
-    graceEarlyMinutes: Number(row.grace_early_minutes) || 0,
+    graceLateMinutes: isCustomRow ? 0 : Number(row.grace_late_minutes) || 0,
+    graceEarlyMinutes: isCustomRow ? 0 : Number(row.grace_early_minutes) || 0,
     status: row.status,
     source: "explicit",
     crossesMidnight,
+  };
+}
+
+/**
+ * Effective schedule window for a given date derived from the employee's
+ * validated work config (assigned shift and/or custom enabled override).
+ */
+export function buildEffectiveScheduleWindow(
+  config: EmployeeWorkConfig,
+  workDate: string,
+): {
+  shiftId: string | null;
+  shiftName: string;
+  scheduledStart: string;
+  scheduledEnd: string;
+  breakMinutes: number;
+  crossesMidnight: boolean;
+} | null {
+  const shift = config.shift;
+  if (!shift.startTime || !shift.endTime) return null;
+  return {
+    shiftId: shift.shiftId,
+    shiftName: shift.shiftName ?? "Scheduled shift",
+    scheduledStart: dhakaLocalToIso(workDate, shift.startTime, false),
+    scheduledEnd: dhakaLocalToIso(workDate, shift.endTime, shift.crossesMidnight),
+    breakMinutes: shift.breakMinutes,
+    crossesMidnight: shift.crossesMidnight,
   };
 }
 
@@ -508,7 +556,7 @@ export async function materializeResolvedScheduleForDate(
   if (resolved.scheduleId) {
     return (await HrmWorkforceModel.findScheduleById(resolved.scheduleId, client)) ?? null;
   }
-  if (!resolved.shiftId) return null;
+  if (!resolved.shiftId && resolved.source !== "weekly_pattern") return null;
 
   const inserted = await HrmWorkforceModel.insertSchedule(client, {
     employeeId: employee.id,

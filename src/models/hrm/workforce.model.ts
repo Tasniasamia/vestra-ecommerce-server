@@ -19,7 +19,7 @@ export interface ShiftRecord {
 export interface ScheduleRecord {
   id: string;
   employee_id: string;
-  shift_id: string;
+  shift_id: string | null;
   work_date: string;
   scheduled_start: string;
   scheduled_end: string;
@@ -35,8 +35,8 @@ export interface ScheduleWithDetails extends ScheduleRecord {
   employee_code: string | null;
   employee_user_id: string;
   shift_name: string;
-  shift_start_time: string;
-  shift_end_time: string;
+  shift_start_time: string | null;
+  shift_end_time: string | null;
   crosses_midnight: boolean;
   break_minutes: number;
   grace_late_minutes: number;
@@ -59,6 +59,8 @@ export interface AttendanceRecord {
   early_leave_seconds: number;
   overtime_seconds: number;
   worked_seconds: number;
+  auto_clocked_out: boolean;
+  auto_clocked_out_at: string | null;
   source: "self" | "admin";
   note: string | null;
   created_by: string | null;
@@ -321,12 +323,16 @@ export const HrmWorkforceModel = {
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const { rows } = await query<ScheduleWithDetails>(
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
-              sh.name AS shift_name, sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              sh.crosses_midnight, sh.break_minutes, sh.grace_late_minutes, sh.grace_early_minutes
+              COALESCE(sh.name, 'Custom schedule') AS shift_name,
+              sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
+              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
+              COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
        JOIN employees e ON e.id = s.employee_id
        JOIN users u ON u.id = e.user_id
-       JOIN shifts sh ON sh.id = s.shift_id
+       LEFT JOIN shifts sh ON sh.id = s.shift_id
        ${where}
        ORDER BY s.work_date DESC, u.full_name ASC`,
       values,
@@ -338,12 +344,16 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<ScheduleWithDetails>(
       client,
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
-              sh.name AS shift_name, sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              sh.crosses_midnight, sh.break_minutes, sh.grace_late_minutes, sh.grace_early_minutes
+              COALESCE(sh.name, 'Custom schedule') AS shift_name,
+              sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
+              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
+              COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
        JOIN employees e ON e.id = s.employee_id
        JOIN users u ON u.id = e.user_id
-       JOIN shifts sh ON sh.id = s.shift_id
+       LEFT JOIN shifts sh ON sh.id = s.shift_id
        WHERE s.id = $1 LIMIT 1`,
       [id],
     );
@@ -354,7 +364,7 @@ export const HrmWorkforceModel = {
     client: PoolClient,
     input: {
       employeeId: string;
-      shiftId: string;
+      shiftId: string | null;
       workDate: string;
       scheduledStart: string;
       scheduledEnd: string;
@@ -386,7 +396,7 @@ export const HrmWorkforceModel = {
     client: PoolClient,
     id: string,
     input: {
-      shiftId: string;
+      shiftId: string | null;
       workDate: string;
       scheduledStart: string;
       scheduledEnd: string;
@@ -421,12 +431,16 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<ScheduleWithDetails>(
       client,
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
-              sh.name AS shift_name, sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              sh.crosses_midnight, sh.break_minutes, sh.grace_late_minutes, sh.grace_early_minutes
+              COALESCE(sh.name, 'Custom schedule') AS shift_name,
+              sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
+              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
+              COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
        JOIN employees e ON e.id = s.employee_id
        JOIN users u ON u.id = e.user_id
-       JOIN shifts sh ON sh.id = s.shift_id
+       LEFT JOIN shifts sh ON sh.id = s.shift_id
        WHERE s.employee_id = $1 AND s.work_date >= $2::date AND s.work_date <= $3::date
          AND s.status IN ('assigned','completed')
        ORDER BY s.work_date ASC`,
@@ -448,12 +462,16 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<ScheduleWithDetails>(
       client,
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
-              sh.name AS shift_name, sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              sh.crosses_midnight, sh.break_minutes, sh.grace_late_minutes, sh.grace_early_minutes
+              COALESCE(sh.name, 'Custom schedule') AS shift_name,
+              sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
+              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
+              COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
        JOIN employees e ON e.id = s.employee_id
        JOIN users u ON u.id = e.user_id
-       JOIN shifts sh ON sh.id = s.shift_id
+       LEFT JOIN shifts sh ON sh.id = s.shift_id
        WHERE s.employee_id = $1 AND s.work_date >= $2::date AND s.work_date <= $3::date
        ORDER BY s.work_date ASC, s.created_at DESC`,
       [employeeId, from, to],
@@ -643,6 +661,7 @@ export const HrmWorkforceModel = {
          late_minutes = $6, early_leave_minutes = $7, overtime_minutes = $8,
          worked_minutes = $9, late_seconds = $10, early_leave_seconds = $11,
          overtime_seconds = $12, worked_seconds = $13, source = $14, note = $15,
+         auto_clocked_out = FALSE, auto_clocked_out_at = NULL,
          updated_by = $16, updated_at = NOW()
        WHERE id = $1 RETURNING *`,
       [
@@ -681,6 +700,73 @@ export const HrmWorkforceModel = {
       [employeeId, start, end],
     );
     return rows;
+  },
+
+  /** Open (not yet clocked-out) attendance records for the server-side auto clock-out job. */
+  async listOpenAttendance(client?: PoolClient, limit = 500): Promise<AttendanceRecord[]> {
+    const { rows } = await runQuery<AttendanceRecord>(
+      client,
+      `SELECT * FROM attendance_records
+       WHERE clock_out_at IS NULL
+       ORDER BY work_date ASC, clock_in_at ASC
+       LIMIT $1`,
+      [limit],
+    );
+    return rows;
+  },
+
+  /**
+   * Server-side automatic clock-out. Only closes a record that is still open,
+   * so a manual earlier clock-out is never overwritten.
+   */
+  async autoClockOutAttendance(
+    client: PoolClient,
+    id: string,
+    input: {
+      clockOutAt: string;
+      status: string;
+      lateMinutes: number;
+      earlyLeaveMinutes: number;
+      overtimeMinutes: number;
+      workedMinutes: number;
+      lateSeconds: number;
+      earlyLeaveSeconds: number;
+      overtimeSeconds: number;
+      workedSeconds: number;
+    },
+  ): Promise<AttendanceRecord | null> {
+    const { rows } = await client.query<AttendanceRecord>(
+      `UPDATE attendance_records SET
+         clock_out_at = $2,
+         status = $3,
+         late_minutes = $4,
+         early_leave_minutes = $5,
+         overtime_minutes = $6,
+         worked_minutes = $7,
+         late_seconds = $8,
+         early_leave_seconds = $9,
+         overtime_seconds = $10,
+         worked_seconds = $11,
+         auto_clocked_out = TRUE,
+         auto_clocked_out_at = $2,
+         updated_at = NOW()
+       WHERE id = $1 AND clock_out_at IS NULL
+       RETURNING *`,
+      [
+        id,
+        input.clockOutAt,
+        input.status,
+        input.lateMinutes,
+        input.earlyLeaveMinutes,
+        input.overtimeMinutes,
+        input.workedMinutes,
+        input.lateSeconds,
+        input.earlyLeaveSeconds,
+        input.overtimeSeconds,
+        input.workedSeconds,
+      ],
+    );
+    return rows[0] ?? null;
   },
 
   async deleteAttendance(client: PoolClient, id: string): Promise<boolean> {
