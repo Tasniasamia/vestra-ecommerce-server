@@ -706,8 +706,10 @@ export const HrmWorkforceModel = {
   async listOpenAttendance(client?: PoolClient, limit = 500): Promise<AttendanceRecord[]> {
     const { rows } = await runQuery<AttendanceRecord>(
       client,
+      // Explicitly recorded absences are never "open" shifts; auto clock-out
+      // must not overwrite an absent day with a computed present/late status.
       `SELECT * FROM attendance_records
-       WHERE clock_out_at IS NULL
+       WHERE clock_out_at IS NULL AND status <> 'absent'
        ORDER BY work_date ASC, clock_in_at ASC
        LIMIT $1`,
       [limit],
@@ -750,7 +752,7 @@ export const HrmWorkforceModel = {
          auto_clocked_out = TRUE,
          auto_clocked_out_at = $2,
          updated_at = NOW()
-       WHERE id = $1 AND clock_out_at IS NULL
+       WHERE id = $1 AND clock_out_at IS NULL AND status <> 'absent'
        RETURNING *`,
       [
         id,

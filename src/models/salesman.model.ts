@@ -104,6 +104,7 @@ export const SalesmanModel = {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS salesman_assigned_at TIMESTAMPTZ;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS salesman_assigned_by UUID REFERENCES users(id) ON DELETE SET NULL;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS salesman_orders_access_granted BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS salesman_orders_update_access_granted BOOLEAN NOT NULL DEFAULT FALSE;
 
       CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_salesman_referral_code
         ON employees (UPPER(salesman_referral_code))
@@ -339,17 +340,25 @@ export const SalesmanModel = {
          VALUES ($1, 'salesman', TRUE, TRUE, TRUE, FALSE, $2)`,
         [emp.user_id, actorUserId],
       );
-      const existingOrders = await client.query(
-        "SELECT 1 FROM employee_permissions WHERE user_id = $1 AND module_key = 'orders' LIMIT 1",
+      const existingOrders = await client.query<{ can_update: boolean }>(
+        "SELECT can_update FROM employee_permissions WHERE user_id = $1 AND module_key = 'orders' LIMIT 1",
         [emp.user_id],
       );
       if (existingOrders.rowCount) {
+        const hadUpdate = existingOrders.rows[0]?.can_update === true;
         await client.query(
           `UPDATE employee_permissions
            SET can_view = TRUE, can_update = TRUE, granted_by = COALESCE(granted_by, $2)
            WHERE user_id = $1 AND module_key = 'orders'`,
           [emp.user_id, actorUserId],
         );
+        if (!hadUpdate) {
+          // Remember that assignment added `update` on top of pre-existing view access.
+          await client.query(
+            "UPDATE employees SET salesman_orders_update_access_granted = TRUE WHERE id = $1",
+            [employeeId],
+          );
+        }
       } else {
         await client.query(
           `INSERT INTO employee_permissions
@@ -377,8 +386,10 @@ export const SalesmanModel = {
         id: string;
         user_id: string;
         salesman_orders_access_granted: boolean;
+        salesman_orders_update_access_granted: boolean;
       }>(
-        "SELECT id, user_id, salesman_orders_access_granted FROM employees WHERE id = $1 FOR UPDATE",
+        `SELECT id, user_id, salesman_orders_access_granted, salesman_orders_update_access_granted
+         FROM employees WHERE id = $1 FOR UPDATE`,
         [employeeId],
       );
       const emp = empRes.rows[0];
@@ -390,6 +401,7 @@ export const SalesmanModel = {
              salesman_assigned_at = NULL,
              salesman_assigned_by = NULL,
              salesman_orders_access_granted = FALSE,
+             salesman_orders_update_access_granted = FALSE,
              updated_at = NOW()
          WHERE id = $1`,
         [employeeId],
@@ -403,6 +415,13 @@ export const SalesmanModel = {
       if (emp.salesman_orders_access_granted) {
         await client.query(
           "DELETE FROM employee_permissions WHERE user_id = $1 AND module_key = 'orders'",
+          [emp.user_id],
+        );
+      } else if (emp.salesman_orders_update_access_granted) {
+        // Keep the pre-existing orders row/other flags, but revert the update grant.
+        await client.query(
+          `UPDATE employee_permissions SET can_update = FALSE
+           WHERE user_id = $1 AND module_key = 'orders'`,
           [emp.user_id],
         );
       }

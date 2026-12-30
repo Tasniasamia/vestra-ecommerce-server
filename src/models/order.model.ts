@@ -811,16 +811,9 @@ export const OrderModel = {
       const order = rows[0];
       if (!order) throw new AppError("Order not found.", 404);
 
-      if (order.status === "cancelled") {
-        throw new AppError("Cancelled orders cannot be confirmed.", 400);
-      }
-      if (order.confirmed_at || ["confirmed", "shipped", "delivered"].includes(order.status)) {
-        throw new AppError("Order has already been confirmed.", 409);
-      }
-      if (order.status !== "pending") {
-        throw new AppError(`Only pending orders can be confirmed (current: ${order.status}).`, 400);
-      }
-
+      // Enforce ownership before exposing any order state to non-admin staff:
+      // a salesman must never be able to probe another salesman's order
+      // (e.g. by distinguishing "already confirmed" from "cancelled").
       if (!actor.isAdmin) {
         if (!actor.employeeId) throw new AppError("Salesman profile required.", 403);
         if (
@@ -829,6 +822,16 @@ export const OrderModel = {
         ) {
           throw new AppError("This order is assigned to another salesman.", 403);
         }
+      }
+
+      if (order.status === "cancelled") {
+        throw new AppError("Cancelled orders cannot be confirmed.", 400);
+      }
+      if (order.confirmed_at || ["confirmed", "shipped", "delivered"].includes(order.status)) {
+        throw new AppError("Order has already been confirmed.", 409);
+      }
+      if (order.status !== "pending") {
+        throw new AppError(`Only pending orders can be confirmed (current: ${order.status}).`, 400);
       }
 
       // Credit the acting salesman, or the assigned salesman when an admin confirms on their behalf.
@@ -997,6 +1000,9 @@ export const OrderModel = {
       if (existing.status === status) {
         return;
       }
+      // Lifecycle is strictly forward-only: Pending → Confirmed → Shipped → Delivered,
+      // with cancellation only from Pending or Confirmed. Confirmation itself goes
+      // through confirmOrder(); status updates may only ship, deliver or cancel.
       if (status === "shipped" && existing.status !== "confirmed") {
         throw new AppError("Order must be confirmed before it can be shipped.", 400);
       }
@@ -1005,9 +1011,6 @@ export const OrderModel = {
       }
       if (status === "cancelled" && existing.status === "shipped") {
         throw new AppError("Shipped orders cannot be cancelled.", 400);
-      }
-      if (status === "shipped" && existing.status === "confirmed") {
-        // allowed
       }
 
       if (status === "cancelled") {
