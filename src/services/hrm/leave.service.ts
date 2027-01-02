@@ -354,6 +354,8 @@ export const HrmLeaveService = {
     status?: string;
     from?: string;
     to?: string;
+    search?: string;
+    department?: string;
     page: number;
     limit: number;
   }) {
@@ -362,6 +364,8 @@ export const HrmLeaveService = {
       status: filters.status,
       from: filters.from,
       to: filters.to,
+      search: filters.search,
+      department: filters.department,
       page: filters.page,
       limit: filters.limit,
     });

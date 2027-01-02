@@ -13,6 +13,7 @@ export interface EmployeeListRow extends HrmEmployeeRecord {
   user_is_verified: boolean;
   user_last_login_at: string | null;
   manager_name?: string | null;
+  salary_currency?: string | null;
   current_salary?: string | number | null;
   assigned_shift_name?: string | null;
   assigned_shift_start_time?: string | null;
@@ -37,6 +38,7 @@ export interface SalaryRevisionRecord {
   reason: string | null;
   created_by: string | null;
   created_at: string;
+  updated_at: string;
 }
 
 export interface PayrollEligibleEmployee {
@@ -53,6 +55,7 @@ export interface PayrollEligibleEmployee {
   employment_type: string | null;
   assigned_shift_id: string | null;
   working_days: number[] | null;
+  weekend_days: number[] | null;
   schedule_start_time: string | null;
   schedule_end_time: string | null;
   schedule_break_minutes: number | null;
@@ -118,7 +121,8 @@ export const HrmEmployeeModel = {
     const { rows } = await query<Record<string, unknown>>(
       `SELECT e.*, u.full_name, u.email, u.phone, u.avatar_url,
               u.is_active AS user_is_active, u.is_verified AS user_is_verified,
-              u.role AS user_role, u.last_login_at, u.created_at AS user_created_at,
+              u.role AS user_role, u.last_login_at AS user_last_login_at, u.last_login_at,
+              u.created_at AS user_created_at, u.updated_at AS user_updated_at,
               m.full_name AS manager_name,
               sh.name AS assigned_shift_name, sh.start_time AS assigned_shift_start_time,
               sh.end_time AS assigned_shift_end_time, sh.break_minutes AS assigned_shift_break_minutes,
@@ -183,8 +187,12 @@ export const HrmEmployeeModel = {
       query<EmployeeListRow>(
         `SELECT e.*, u.full_name, u.email, u.phone, u.avatar_url,
                 u.is_active AS user_is_active, u.is_verified AS user_is_verified,
-                u.last_login_at,
+                u.last_login_at AS user_last_login_at, u.last_login_at,
+                u.created_at AS user_created_at, u.updated_at AS user_updated_at,
                 mu.full_name AS manager_name,
+                (SELECT sr.currency FROM employee_salary_revisions sr
+                  WHERE sr.employee_id = e.id
+                  ORDER BY sr.effective_from DESC, sr.created_at DESC LIMIT 1) AS salary_currency,
                 sh.name AS assigned_shift_name, sh.start_time AS assigned_shift_start_time,
                 sh.end_time AS assigned_shift_end_time, sh.break_minutes AS assigned_shift_break_minutes,
                 sh.crosses_midnight AS assigned_shift_crosses_midnight
@@ -237,25 +245,30 @@ export const HrmEmployeeModel = {
     return rows;
   },
 
-  /**
-   * Employees eligible for automatic schedule-record materialisation. Includes
-   * only active/on-leave staff who either have a shift template assigned or
-   * explicitly enabled custom schedule times.
-   */
-  async listForScheduleAutomation(): Promise<HrmEmployeeRecord[]> {
-    const { rows } = await query<HrmEmployeeRecord>(
-      `SELECT e.*
+  /** Active/on-leave employees with user identity for shift exchange availability. */
+  async listActiveForShiftExchange(client?: PoolClient): Promise<
+    Array<HrmEmployeeRecord & { full_name: string; email: string }>
+  > {
+    const { rows } = await runQuery<HrmEmployeeRecord & { full_name: string; email: string }>(
+      client,
+      `SELECT e.*, u.full_name, u.email
        FROM employees e
        JOIN users u ON u.id = e.user_id
-       WHERE e.status <> 'terminated'
+       WHERE e.status IN ('active','on_leave')
          AND u.is_active = TRUE
-         AND (
-           e.assigned_shift_id IS NOT NULL
-           OR (e.schedule_custom_enabled = TRUE
-               AND e.schedule_start_time IS NOT NULL
-               AND e.schedule_end_time IS NOT NULL)
-         )
-       ORDER BY e.created_at ASC`,
+       ORDER BY u.full_name ASC`,
+    );
+    return rows;
+  },
+
+  /**
+   * Every employee profile for the post-day schedule job. The job itself
+   * decides eligibility per date (joining/termination dates, pattern, leave,
+   * holiday and confirmed exchanges).
+   */
+  async listAllForDailySchedule(): Promise<HrmEmployeeRecord[]> {
+    const { rows } = await query<HrmEmployeeRecord>(
+      `SELECT * FROM employees ORDER BY created_at ASC`,
     );
     return rows;
   },
@@ -289,6 +302,7 @@ export const HrmEmployeeModel = {
       presentAddress?: string | null;
       assignedShiftId?: string | null;
       workingDays?: number[] | null;
+      weekendDays?: number[] | null;
       scheduleStartTime?: string | null;
       scheduleEndTime?: string | null;
       scheduleBreakMinutes?: number | null;
@@ -301,11 +315,11 @@ export const HrmEmployeeModel = {
       `INSERT INTO employees
          (user_id, employee_code, department, designation, salary, joined_at, status,
           termination_date, manager_id, employment_type, work_location, present_address,
-          assigned_shift_id, working_days, schedule_start_time, schedule_end_time,
+          assigned_shift_id, working_days, weekend_days, schedule_start_time, schedule_end_time,
           schedule_break_minutes, schedule_crosses_midnight, schedule_custom_enabled,
           created_by, updated_by)
        VALUES ($1,$2,$3,$4,$5,COALESCE($6::date, (NOW() AT TIME ZONE 'Asia/Dhaka')::date),$7,$8,$9,$10,$11,$12,
-               $13,$14,$15::time,$16::time,$17,$18,$19,$20,$20)
+               $13,$14,$21,$15::time,$16::time,$17,$18,$19,$20,$20)
        RETURNING *`,
       [
         input.userId,
@@ -328,6 +342,7 @@ export const HrmEmployeeModel = {
         input.scheduleCrossesMidnight ?? null,
         input.scheduleCustomEnabled ?? false,
         input.createdBy ?? null,
+        input.weekendDays ?? null,
       ],
     );
     return rows[0];
@@ -349,6 +364,7 @@ export const HrmEmployeeModel = {
       presentAddress?: string | null;
       assignedShiftId?: string | null;
       workingDays?: number[] | null;
+      weekendDays?: number[] | null;
       scheduleStartTime?: string | null;
       scheduleEndTime?: string | null;
       scheduleBreakMinutes?: number | null;
@@ -377,6 +393,7 @@ export const HrmEmployeeModel = {
     if (input.presentAddress !== undefined) add("present_address", input.presentAddress);
     if (input.assignedShiftId !== undefined) add("assigned_shift_id", input.assignedShiftId);
     if (input.workingDays !== undefined) add("working_days", input.workingDays);
+    if (input.weekendDays !== undefined) add("weekend_days", input.weekendDays);
     if (input.scheduleStartTime !== undefined) add("schedule_start_time", input.scheduleStartTime);
     if (input.scheduleEndTime !== undefined) add("schedule_end_time", input.scheduleEndTime);
     if (input.scheduleBreakMinutes !== undefined) add("schedule_break_minutes", input.scheduleBreakMinutes);
@@ -437,14 +454,54 @@ export const HrmEmployeeModel = {
     return rows[0];
   },
 
-  async listSalaryRevisions(employeeId: string): Promise<SalaryRevisionRecord[]> {
+  async listSalaryRevisions(
+    employeeId: string,
+    filters?: {
+      from?: string;
+      to?: string;
+      changeType?: string;
+      department?: string;
+      page?: number;
+      limit?: number;
+    },
+  ): Promise<{ revisions: SalaryRevisionRecord[]; total: number }> {
+    const where: string[] = ["employee_id = $1"];
+    const values: unknown[] = [employeeId];
+    let idx = 2;
+    if (filters?.from) {
+      where.push(`effective_from >= $${idx++}::date`);
+      values.push(filters.from);
+    }
+    if (filters?.to) {
+      where.push(`effective_from <= $${idx++}::date`);
+      values.push(filters.to);
+    }
+    if (filters?.changeType) {
+      where.push(`change_type = $${idx++}`);
+      values.push(filters.changeType);
+    }
+    if (filters?.department) {
+      where.push(`department ILIKE $${idx++}`);
+      values.push(filters.department);
+    }
+    const whereSql = where.join(" AND ");
+    const countRes = await query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM employee_salary_revisions WHERE ${whereSql}`,
+      values,
+    );
+    let pageSql = "";
+    const pageValues = [...values];
+    if (filters?.page && filters?.limit) {
+      pageSql = ` LIMIT $${idx++} OFFSET $${idx++}`;
+      pageValues.push(filters.limit, (filters.page - 1) * filters.limit);
+    }
     const { rows } = await query<SalaryRevisionRecord>(
       `SELECT * FROM employee_salary_revisions
-       WHERE employee_id = $1
-       ORDER BY effective_from DESC, created_at DESC`,
-      [employeeId],
+       WHERE ${whereSql}
+       ORDER BY effective_from DESC, created_at DESC${pageSql}`,
+      pageValues,
     );
-    return rows;
+    return { revisions: rows, total: Number(countRes.rows[0]?.count ?? 0) };
   },
 
   async listEligibleForPayroll(
@@ -456,7 +513,7 @@ export const HrmEmployeeModel = {
       client,
       `SELECT e.id, e.user_id, e.employee_code, u.full_name, u.email,
               e.department, e.designation, e.joined_at, e.termination_date, e.status,
-              e.employment_type, e.assigned_shift_id, e.working_days,
+              e.employment_type, e.assigned_shift_id, e.working_days, e.weekend_days,
               e.schedule_start_time, e.schedule_end_time, e.schedule_break_minutes,
               e.schedule_crosses_midnight, e.schedule_custom_enabled,
               sh.id AS shift_id, sh.name AS shift_name, sh.start_time AS shift_start_time,

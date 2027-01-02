@@ -12,6 +12,8 @@ import { query, pool } from "../src/config/db";
 import { UserModel } from "../src/models/user.model";
 import { hashPassword } from "../src/utils/crypto";
 import { addDays, eachDate, todayDhaka, weekdayOfDate } from "../src/utils/hrm-date";
+import { HrmWorkforceService } from "../src/services/hrm/workforce.service";
+import { HrmEmployeeModel } from "../src/models/hrm/employee.model";
 
 const API = process.env.E2E_API_BASE ?? "http://localhost:5000/api/v1";
 const RUN_ID = `${Date.now().toString(36)}${crypto.randomBytes(2).toString("hex")}`;
@@ -21,7 +23,29 @@ const REQUEST_TIMEOUT_MS = 180_000;
 
 type ApiResult = { status: number; body: any; data: any };
 
-async function api(
+const accessAlias = new Map<string, string>();
+const refreshByAccess = new Map<string, string>();
+
+function rememberSession(data: { accessToken?: string; refreshToken?: string } | null | undefined) {
+  if (data?.accessToken && data?.refreshToken) {
+    refreshByAccess.set(data.accessToken, data.refreshToken);
+    if (!accessAlias.has(data.accessToken)) accessAlias.set(data.accessToken, data.accessToken);
+  }
+}
+
+function resolveAccessToken(token: string): string {
+  let current = token;
+  let guard = 0;
+  while (guard < 20) {
+    const next = accessAlias.get(current);
+    if (!next || next === current) break;
+    current = next;
+    guard += 1;
+  }
+  return current;
+}
+
+async function sendRequest(
   method: string,
   path: string,
   opts: { token?: string; body?: unknown; timeoutMs?: number } = {},
@@ -49,6 +73,43 @@ async function api(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function refreshExpiredAccessToken(oldAccess: string): Promise<string | null> {
+  const currentAccess = resolveAccessToken(oldAccess);
+  const refreshToken = refreshByAccess.get(currentAccess);
+  if (!refreshToken) return null;
+  const res = await sendRequest("POST", "/auth/refresh", { body: { refreshToken } });
+  if (res.status !== 200 || !res.data?.accessToken || !res.data?.refreshToken) return null;
+  const newAccess = String(res.data.accessToken);
+  const newRefresh = String(res.data.refreshToken);
+  rememberSession({ accessToken: newAccess, refreshToken: newRefresh });
+  accessAlias.set(currentAccess, newAccess);
+  accessAlias.set(oldAccess, newAccess);
+  refreshByAccess.delete(currentAccess);
+  return newAccess;
+}
+
+async function api(
+  method: string,
+  path: string,
+  opts: { token?: string; body?: unknown; timeoutMs?: number } = {},
+): Promise<ApiResult> {
+  const initialToken = opts.token ? resolveAccessToken(opts.token) : undefined;
+  let res = await sendRequest(method, path, { ...opts, token: initialToken });
+  const canRefresh =
+    res.status === 401 &&
+    Boolean(opts.token) &&
+    !path.startsWith("/auth/login") &&
+    !path.startsWith("/auth/refresh") &&
+    !path.startsWith("/auth/logout");
+  if (canRefresh) {
+    const refreshed = await refreshExpiredAccessToken(opts.token!);
+    if (refreshed) {
+      res = await sendRequest(method, path, { ...opts, token: refreshed });
+    }
+  }
+  return res;
 }
 
 const num = (v: unknown): number => Number(v);
@@ -96,6 +157,8 @@ async function scenario(id: number, name: string, fn: () => Promise<void>) {
 const ctx: any = {
   userIds: [] as string[],
   employeeIds: [] as string[],
+  dailyRunDates: [] as string[],
+  attendanceRestores: [] as Array<{ id: string; scheduleId: string | null }>,
 };
 const testStart = new Date().toISOString();
 let perfBefore: any = null;
@@ -110,8 +173,31 @@ function registerEmployee(employeeId: string, userId: string) {
 
 async function login(email: string, password: string) {
   const res = await api("POST", "/auth/login", { body: { email, password } });
+  if (res.status === 403 && res.data?.requiresVerification) {
+    // Admin-created employee accounts start unverified: complete the first
+    // login through the email OTP verification flow with a known test OTP.
+    const knownOtp = "123456";
+    const otpHash = crypto.createHash("sha256").update(knownOtp).digest("hex");
+    await query(
+      `UPDATE email_otps SET otp_hash = $2, attempts = 0
+       WHERE user_id = (SELECT id FROM users WHERE LOWER(email) = LOWER($1))
+         AND purpose = 'register' AND consumed_at IS NULL`,
+      [email, otpHash],
+    );
+    const verified = await api("POST", "/auth/verify-otp", {
+      body: { email, otp: knownOtp, purpose: "register" },
+    });
+    eq(verified.status, 200, `verify otp login ${email}`);
+    truthy(
+      verified.data?.accessToken && verified.data?.refreshToken && verified.data?.sessionId,
+      "login tokens",
+    );
+    rememberSession(verified.data);
+    return verified.data;
+  }
   eq(res.status, 200, `login ${email}`);
   truthy(res.data?.accessToken && res.data?.refreshToken && res.data?.sessionId, "login tokens");
+  rememberSession(res.data);
   return res.data;
 }
 
@@ -128,6 +214,232 @@ async function notificationToken(token: string, type: string): Promise<string> {
   );
   if (!found) throw new Error(`No notification of type ${type} with a token link found`);
   return tokenFromLink(found.link);
+}
+
+/** Insert a legacy snapshot-less roster row directly (pre-generation era). */
+async function seedLegacySchedule(
+  employeeId: string,
+  shiftId: string,
+  workDate: string,
+  startTime: string,
+  endTime: string,
+): Promise<string> {
+  const { rows } = await query<{ id: string }>(
+    `INSERT INTO employee_schedules
+       (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status)
+     VALUES ($1, $2, $3::date, $4, $5, 'assigned')
+     RETURNING id`,
+    [
+      employeeId,
+      shiftId,
+      workDate,
+      `${workDate}T${startTime}:00+06:00`,
+      `${workDate}T${endTime}:00+06:00`,
+    ],
+  );
+  return rows[0].id;
+}
+
+async function deleteSchedulesById(ids: string[]) {
+  if (!ids.length) return;
+  await query("DELETE FROM employee_schedules WHERE id = ANY($1::uuid[])", [ids]);
+}
+
+async function fetchScheduleRowsForEmployeeDate(employeeId: string, workDate: string) {
+  const { rows } = await query<any>(
+    `SELECT * FROM employee_schedules
+     WHERE employee_id = $1 AND work_date = $2::date
+     ORDER BY created_at ASC`,
+    [employeeId, workDate],
+  );
+  return rows;
+}
+
+async function setEmployeeWorkConfig(
+  adminToken: string,
+  employeeId: string,
+  body: Record<string, unknown>,
+  label: string,
+) {
+  const res = await api("PATCH", `/hrm/employees/${employeeId}`, {
+    token: adminToken,
+    body: { schedule_custom_enabled: false, ...body },
+  });
+  eq(res.status, 200, label);
+  return res.data;
+}
+
+async function applyAndApproveLeave(
+  adminToken: string,
+  employeeToken: string,
+  leaveTypeId: string,
+  workDate: string,
+  reason: string,
+): Promise<string> {
+  const apply = await api("POST", "/hrm/me/leave-requests", {
+    token: employeeToken,
+    body: {
+      leave_type_id: leaveTypeId,
+      start_date: workDate,
+      end_date: workDate,
+      reason,
+    },
+  });
+  eq(apply.status, 201, `apply leave ${workDate}`);
+  const id = apply.data.request.id as string;
+  const approve = await api("PATCH", `/hrm/leave-requests/${id}/approve`, {
+    token: adminToken,
+    body: { decision_note: reason },
+  });
+  eq(approve.status, 200, `approve leave ${workDate}`);
+  return id;
+}
+
+async function countSchedulesOnDates(employeeIds: string[], dates: string[]) {
+  if (!employeeIds.length || !dates.length) return 0;
+  const { rows } = await query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count FROM employee_schedules
+     WHERE employee_id = ANY($1::uuid[]) AND work_date = ANY($2::date[])`,
+    [employeeIds, dates],
+  );
+  return rows[0].count;
+}
+
+async function insertDailyRun(
+  workDate: string,
+  status: "processing" | "completed" | "failed",
+  attempts = 1,
+  lastError: string | null = null,
+) {
+  await query(
+    `INSERT INTO hrm_daily_schedule_runs
+       (work_date, status, attempts, last_error, started_at, completed_at, updated_at)
+     VALUES ($1::date, $2::varchar(16), $3, $4, NOW(),
+             CASE WHEN $5::boolean THEN NOW() ELSE NULL END, NOW())
+     ON CONFLICT (work_date) DO UPDATE SET
+       status = EXCLUDED.status,
+       attempts = EXCLUDED.attempts,
+       last_error = EXCLUDED.last_error,
+       started_at = NOW(),
+       completed_at = EXCLUDED.completed_at,
+       updated_at = NOW()`,
+    [workDate, status, attempts, lastError, status === "completed"],
+  );
+}
+
+async function seedCompletedDailyRun(workDate: string) {
+  await insertDailyRun(workDate, "completed", 1, null);
+  if (!ctx.dailyRunDates.includes(workDate)) ctx.dailyRunDates.push(workDate);
+}
+
+function registerRunDate(workDate: string) {
+  if (!ctx.dailyRunDates.includes(workDate)) ctx.dailyRunDates.push(workDate);
+}
+
+function expectError(res: ApiResult, status: number, text: string | undefined, label: string) {
+  eq(res.status, status, label);
+  if (text) {
+    const message = String(res.body?.message ?? "");
+    truthy(
+      message.includes(text),
+      `${label}: expected error message to include ${JSON.stringify(text)}, got ${JSON.stringify(message)}`,
+    );
+  }
+}
+
+async function employeeRecord(employeeId: string) {
+  const record = await HrmEmployeeModel.findById(employeeId);
+  if (!record) throw new Error(`Employee record not found: ${employeeId}`);
+  return record;
+}
+
+function empActor(emp: { userId: string; email: string; employeeId: string }) {
+  return { userId: emp.userId, email: emp.email, employeeId: emp.employeeId };
+}
+
+async function fetchAttendanceForEmployeeDate(employeeId: string, workDate: string) {
+  const { rows } = await query<any>(
+    `SELECT * FROM attendance_records
+     WHERE employee_id = $1 AND work_date = $2::date
+     LIMIT 1`,
+    [employeeId, workDate],
+  );
+  return rows[0] ?? null;
+}
+
+async function fetchDailyRun(workDate: string) {
+  const { rows } = await query<any>(
+    "SELECT * FROM hrm_daily_schedule_runs WHERE work_date = $1::date LIMIT 1",
+    [workDate],
+  );
+  return rows[0] ?? null;
+}
+
+async function ensureCompletedRun(workDate: string) {
+  const existing = await fetchDailyRun(workDate);
+  if (!existing || existing.status !== "completed") {
+    await insertDailyRun(workDate, "completed", existing?.attempts ?? 1, null);
+  }
+  if (!ctx.dailyRunDates.includes(workDate)) ctx.dailyRunDates.push(workDate);
+}
+
+async function fetchScheduleRow(id: string) {
+  const { rows } = await query<any>("SELECT * FROM employee_schedules WHERE id = $1", [id]);
+  return rows[0] ?? null;
+}
+
+function assertAttendanceCoreUnchanged(before: any, after: any, label: string) {
+  truthy(before && after, `${label}: attendance exists`);
+  eq(after.id, before.id, `${label}: same attendance id`);
+  eq(tsMs(after.clock_in_at), tsMs(before.clock_in_at), `${label}: clock-in preserved`);
+  eq(
+    after.clock_out_at === null ? null : tsMs(after.clock_out_at),
+    before.clock_out_at === null ? null : tsMs(before.clock_out_at),
+    `${label}: clock-out preserved`,
+  );
+  eq(after.status, before.status, `${label}: attendance status preserved`);
+  eq(after.note ?? null, before.note ?? null, `${label}: attendance note preserved`);
+}
+
+/** Instant corresponding to a Dhaka (UTC+6) local wall-clock date/time. */
+function dhakaTime(date: string, hhmm: string): Date {
+  const [h, m] = hhmm.split(":").map(Number);
+  const utcMidnight = Date.parse(`${date}T00:00:00.000Z`);
+  return new Date(utcMidnight + (h * 60 + m - 6 * 60) * 60 * 1000);
+}
+
+async function seedLegacyScheduleWithStatus(
+  employeeId: string,
+  shiftId: string,
+  workDate: string,
+  startTime: string,
+  endTime: string,
+  status: string,
+): Promise<string> {
+  const { rows } = await query<{ id: string }>(
+    `INSERT INTO employee_schedules
+       (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status)
+     VALUES ($1, $2, $3::date, $4, $5, $6)
+     RETURNING id`,
+    [
+      employeeId,
+      shiftId,
+      workDate,
+      `${workDate}T${startTime}:00+06:00`,
+      `${workDate}T${endTime}:00+06:00`,
+      status,
+    ],
+  );
+  return rows[0].id;
+}
+
+const tsMs = (value: unknown): number => new Date(String(value)).getTime();
+
+function schedulesOverlap(
+  a: { scheduled_start: string; scheduled_end: string },
+  b: { scheduled_start: string; scheduled_end: string },
+): boolean {
+  return tsMs(a.scheduled_start) < tsMs(b.scheduled_end) && tsMs(b.scheduled_start) < tsMs(a.scheduled_end);
 }
 
 async function cleanup() {
@@ -183,7 +495,13 @@ async function cleanup() {
         `DELETE FROM notifications
          WHERE created_at >= $1
            AND NOT (user_id = ANY($2::uuid[]))
-           AND type IN ('hrm_leave_requested','hrm_leave_cancelled')`,
+           AND type IN (
+             'hrm_leave_requested','hrm_leave_cancelled',
+             'hrm_shift_exchange_requested','hrm_shift_exchange_sent',
+             'hrm_shift_exchange_pending_approval','hrm_shift_exchange_approved',
+             'hrm_shift_exchange_rejected','hrm_shift_exchange_cancelled',
+             'hrm_shift_exchange_accepted_by_target'
+           )`,
         [testStart, uIds],
       );
       await q("delete test carts", "DELETE FROM carts WHERE user_id = ANY($1::uuid[])", [uIds]);
@@ -262,6 +580,33 @@ async function cleanup() {
       await q("delete refresh tokens", "DELETE FROM refresh_tokens WHERE user_id = ANY($1::uuid[])", [uIds]);
       await q("delete activity sessions", "DELETE FROM user_activity_sessions WHERE user_id = ANY($1::uuid[]) OR employee_id = ANY($2::uuid[])", [uIds, eIds]);
       await q("delete users", "DELETE FROM users WHERE id = ANY($1::uuid[])", [uIds]);
+    }
+
+    if (ctx.dailyRunDates.length) {
+      const runDates: string[] = Array.from(new Set(ctx.dailyRunDates as string[]));
+      await q(
+        "delete synthetic non-test schedules",
+        `DELETE FROM employee_schedules
+         WHERE work_date = ANY($1::date[])
+           AND shift_exchange_request_id IS NULL
+           AND created_by IS NULL
+           AND employee_id NOT IN (
+             SELECT id FROM employees WHERE user_id = ANY($2::uuid[])
+           )`,
+        [runDates, userIds.length ? userIds : ["00000000-0000-0000-0000-000000000000"]],
+      );
+      for (const restore of ctx.attendanceRestores as Array<{ id: string; scheduleId: string | null }>) {
+        await q(
+          "restore synthetic attendance link",
+          "UPDATE attendance_records SET schedule_id = $2 WHERE id = $1",
+          [restore.id, restore.scheduleId],
+        );
+      }
+      await q(
+        "delete daily schedule runs",
+        "DELETE FROM hrm_daily_schedule_runs WHERE work_date = ANY($1::date[])",
+        [runDates],
+      );
     }
   } catch (err) {
     errors.push(`cleanup unexpected: ${err instanceof Error ? err.message : String(err)}`);
@@ -463,7 +808,7 @@ async function main() {
     };
   };
 
-  await scenario(1, "Admin creates employees (with auto-created verified accounts, salary revisions & work configuration)", async () => {
+  await scenario(1, "Admin creates employees (with auto-created unverified accounts, salary revisions & work configuration)", async () => {
     // Default shift templates are seeded only when the shifts table was empty.
     const shiftsRes = await api("GET", "/hrm/shifts", { token: adminToken });
     eq(shiftsRes.status, 200, "list shifts");
@@ -533,6 +878,7 @@ async function main() {
         schedule_start_time: e4StartTime,
         schedule_end_time: e4EndTime,
         schedule_break_minutes: e4BreakMinutes,
+        schedule_custom_enabled: true,
       },
     });
     eq(r4.status, 201, "create configured employee E4");
@@ -580,37 +926,31 @@ async function main() {
       "E4 daily working minutes = span minus break",
     );
 
-    // Weekly pattern materialised as concrete roster rows only on working days.
+    // Recurring pattern is configuration only: no future schedule rows are
+    // materialised on creation, and the recorded-only admin list stays empty.
     const rangeEnd = addDays(today, 13);
-    const expectedDates = eachDate(today, rangeEnd).filter((d) =>
-      e4WorkingDays.includes(weekdayOfDate(d)),
-    );
     const e4SchedulesRes = await api(
       "GET",
       `/hrm/schedules?employee_id=${r4.data.employee.id}&from=${today}&to=${rangeEnd}&limit=100`,
       { token: adminToken },
     );
-    eq(e4SchedulesRes.status, 200, "list E4 auto-materialised schedules");
-    eq(e4SchedulesRes.data.schedules.length, expectedDates.length, "E4 schedules only on working days");
-    const e4ScheduleDates = e4SchedulesRes.data.schedules
-      .map((s: any) => String(s.work_date).slice(0, 10))
-      .sort();
-    eq(e4ScheduleDates.join(","), expectedDates.join(","), "E4 schedule dates match working days");
-    const todayRow = e4SchedulesRes.data.schedules.find(
-      (s: any) => String(s.work_date).slice(0, 10) === today,
+    eq(e4SchedulesRes.status, 200, "list E4 recorded schedules");
+    eq(e4SchedulesRes.data.schedules.length, 0, "E4 has no pre-generated future schedule rows");
+    const e4RowsNow = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1",
+      [r4.data.employee.id],
     );
-    truthy(todayRow, "E4 has a schedule today (today is a working day)");
-    eq(todayRow.created_by, null, "materialised schedule has no manual creator");
-    eq(
-      new Date(todayRow.scheduled_start).getTime(),
-      new Date(`${today}T${e4StartTime}+06:00`).getTime(),
-      "materialised schedule uses custom start time",
-    );
-    eq(
-      new Date(todayRow.scheduled_end).getTime(),
-      new Date(`${today}T${e4EndTime}+06:00`).getTime(),
-      "materialised schedule uses custom end time",
-    );
+    eq(e4RowsNow.rows[0].count, 0, "no schedule rows materialised for configured E4");
+    const createSchedForbidden = await api("POST", "/hrm/schedules", {
+      token: adminToken,
+      body: { employee_id: r4.data.employee.id, shift_id: dayShiftId, work_date: today },
+    });
+    eq(createSchedForbidden.status, 403, "admin schedule creation endpoint disabled");
+    const bulkSchedForbidden = await api("POST", "/hrm/schedules/bulk", {
+      token: adminToken,
+      body: { employee_ids: [r4.data.employee.id], shift_id: dayShiftId, work_dates: [today] },
+    });
+    eq(bulkSchedForbidden.status, 403, "admin bulk schedule generation endpoint disabled");
 
     ctx.emp = {
       e1: { employeeId: r1.data.employee.id, userId: r1.data.employee.user_id, email: r1.data.employee.email, employeeCode: r1.data.employee.employee_code, initialRevisionId: r1.data.salary_history[0].id },
@@ -775,18 +1115,20 @@ async function main() {
     const e1 = ctx.emp.e1;
     const e2 = ctx.emp.e2;
 
-    const sched = await api("POST", "/hrm/schedules", {
+    // No manual schedule creation: the flexible shift comes from E1's dynamic
+    // recurring work configuration (assigned shift + working day = today).
+    const cfg = await api("PATCH", `/hrm/employees/${e1.employeeId}`, {
       token: adminToken,
-      body: { employee_id: e1.employeeId, shift_id: flexShiftId, work_date: today },
+      body: { assigned_shift_id: flexShiftId, working_days: [weekdayOfDate(today)] },
     });
-    eq(sched.status, 201, "create today's flex schedule for E1");
-    ctx.todayScheduleId = sched.data.schedule.id;
-
-    const dupSched = await api("POST", "/hrm/schedules", {
-      token: adminToken,
-      body: { employee_id: e1.employeeId, shift_id: flexShiftId, work_date: today },
-    });
-    eq(dupSched.status, 409, "duplicate active schedule rejected");
+    eq(cfg.status, 200, "configure E1 dynamic flex shift for today");
+    eq(cfg.data.work_config.effective_shift.shiftId, flexShiftId, "E1 assigned flex shift");
+    eq(cfg.data.work_config.effective_shift.source, "assigned_shift", "E1 no custom override");
+    eq(
+      cfg.data.work_config.effective_shift.startTime.slice(0, 5),
+      fmtMin(flexStartMin),
+      "E1 effective start time from shift template",
+    );
 
     const noScheduleClockIn = await api("POST", "/hrm/me/attendance/clock-in", { token: e2.token, body: {} });
     eq(noScheduleClockIn.status, 400, "clock-in without an active schedule rejected");
@@ -797,6 +1139,7 @@ async function main() {
     truthy(record.clock_in_at, "clock_in_at set");
     eq(record.clock_out_at, null, "clock_out_at null after clock-in");
     eq(record.source, "self", "attendance source self");
+    eq(record.schedule_id, null, "clock-in does not create or attach a schedule row");
     eq(record.worked_minutes, 0, "worked minutes zero before clock-out");
     eq(record.worked_seconds, 0, "worked seconds zero before clock-out");
     // Exact lateness is measured against the scheduled start (zero grace) in seconds.
@@ -849,6 +1192,27 @@ async function main() {
     eq(adminList.data.records.length, 1, "admin sees clocked record");
     eq(adminList.data.records[0].id, record.id, "admin record id matches");
     eq(num(adminList.data.records[0].worked_seconds), rawWorkedSeconds, "admin list exposes worked_seconds");
+
+    // Attendance (clock-in/out) must never materialise a schedule record.
+    const e1SchedRows = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1 AND work_date = $2::date",
+      [e1.employeeId, today],
+    );
+    eq(e1SchedRows.rows[0].count, 0, "clock-in/clock-out created no schedule row");
+    const e1AttRow = await query<{ schedule_id: string | null }>(
+      "SELECT schedule_id FROM attendance_records WHERE id = $1",
+      [record.id],
+    );
+    eq(e1AttRow.rows[0].schedule_id, null, "attendance schedule_id stays null without an explicit schedule");
+
+    // Restore E1's original unconfigured state for later scenarios/payroll.
+    const restore = await api("PATCH", `/hrm/employees/${e1.employeeId}`, {
+      token: adminToken,
+      body: { assigned_shift_id: null, working_days: null, schedule_custom_enabled: false },
+    });
+    eq(restore.status, 200, "restore E1 default work configuration");
+    eq(restore.data.work_config.effective_shift.source, "none", "E1 work config restored");
+    eq(restore.data.work_config.working_days, null, "E1 working days restored");
   });
 
   // =========================================================================
@@ -862,7 +1226,8 @@ async function main() {
     const e4StartIso = `${today}T${e4StartTime}+06:00`;
     const e4EndIso = `${today}T${e4EndTime}+06:00`;
 
-    // Self schedule view exposes personal work config + weekly pattern rows.
+    // Self schedule view exposes personal work config but only recorded rows:
+    // the recurring pattern is resolved dynamically and never pre-generated.
     const selfSched = await api(
       "GET",
       `/hrm/me/schedules?from=${today}&to=${e4RangeEnd}&limit=100`,
@@ -880,18 +1245,16 @@ async function main() {
       e4StartTime,
       "E4 self schedule effective start",
     );
-    const e4ExpectedInitialDates = eachDate(today, e4RangeEnd).filter((d) =>
-      e4WorkingDays.includes(weekdayOfDate(d)),
+    eq(selfSched.data.schedules.length, 0, "self schedule list contains no pre-generated future rows");
+    const e4RowsBefore = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1",
+      [e4.employeeId],
     );
-    const e4SelfDates = selfSched.data.schedules
-      .map((s: any) => String(s.work_date).slice(0, 10))
-      .filter((d: string) => d >= today && d <= e4RangeEnd)
-      .sort();
-    eq(e4SelfDates.join(","), e4ExpectedInitialDates.join(","), "E4 self schedules only on working days");
+    eq(e4RowsBefore.rows[0].count, 0, "opening self schedule generates no schedule rows");
 
+    // The legacy ensure endpoint no longer exists (no bulk generation).
     const ensureRes = await api("POST", "/hrm/me/schedules/ensure", { token: e4.token, body: {} });
-    eq(ensureRes.status, 200, "E4 ensure materialised schedules");
-    eq(num(ensureRes.data.created), 0, "already materialised weekly schedules are not duplicated");
+    eq(ensureRes.status, 404, "legacy schedule ensure endpoint removed");
 
     // Clock-in after exact scheduled start => late seconds recorded immediately.
     const clockIn = await api("POST", "/hrm/me/attendance/clock-in", {
@@ -908,7 +1271,13 @@ async function main() {
     eq(num(e4Rec.late_seconds), e4ExpectedLateSeconds, "E4 clock-in late_seconds exact");
     eq(num(e4Rec.late_minutes), Math.floor(e4ExpectedLateSeconds / 60), "E4 clock-in late_minutes derived");
     eq(e4Rec.status, "late", "E4 clock-in after start records late status");
+    eq(e4Rec.schedule_id, null, "E4 dynamic-pattern clock-in creates no schedule row");
     e4AttendanceId = e4Rec.id;
+    const e4SchedAfterIn = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1",
+      [e4.employeeId],
+    );
+    eq(e4SchedAfterIn.rows[0].count, 0, "no schedule row materialised by E4 clock-in");
 
     const dupE4In = await api("POST", "/hrm/me/attendance/clock-in", { token: e4.token, body: {} });
     eq(dupE4In.status, 409, "E4 duplicate clock-in rejected");
@@ -996,25 +1365,79 @@ async function main() {
       "E4 daily working minutes recomputed after break update",
     );
 
-    // Auto-materialised schedules are replaced to match the new working days only.
-    const e4ExpectedFinalDates = eachDate(today, e4RangeEnd).filter((d) =>
-      e4FinalWorkingDays.includes(weekdayOfDate(d)),
-    );
+    // Changing recurring config must not materialise or mutate schedule rows;
+    // the dynamic calendar updates immediately instead.
     const e4SchedulesAfter = await api(
       "GET",
       `/hrm/schedules?employee_id=${e4.employeeId}&from=${today}&to=${e4RangeEnd}&limit=100`,
       { token: adminToken },
     );
-    eq(e4SchedulesAfter.status, 200, "list E4 schedules after work config update");
-    const e4FinalDates = e4SchedulesAfter.data.schedules
-      .map((s: any) => String(s.work_date).slice(0, 10))
-      .sort();
-    eq(e4FinalDates.join(","), e4ExpectedFinalDates.join(","), "E4 schedules re-materialised for new working days");
-    eq(
-      e4FinalDates.includes(today),
-      false,
-      "today removed from materialised schedules after working-days update",
+    eq(e4SchedulesAfter.status, 200, "list E4 recorded schedules after work config update");
+    eq(e4SchedulesAfter.data.schedules.length, 0, "work config update generates no schedule rows");
+    const e4RowsAfter = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1",
+      [e4.employeeId],
     );
+    eq(e4RowsAfter.rows[0].count, 0, "no schedule rows exist for E4 after config update");
+    const e4AttAfter = await api("GET", `/hrm/me/attendance?from=${today}&to=${today}`, { token: e4.token });
+    eq(e4AttAfter.data.records.length, 1, "E4 attendance preserved after schedule config update");
+    eq(e4AttAfter.data.records[0].clock_in_at, e4Rec.clock_in_at, "E4 attendance clock-in preserved");
+    eq(e4AttAfter.data.records[0].clock_out_at, e4Out.clock_out_at, "E4 attendance clock-out preserved");
+    const e4Calendar = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${today}&to=${addDays(today, 20)}`,
+      { token: e4.token },
+    );
+    eq(e4Calendar.status, 200, "E4 exchange calendar resolves dynamic pattern");
+    const calToday = e4Calendar.data.days.find((d: any) => d.date === today);
+    eq(calToday.reason, "today", "calendar disables today");
+    const e4HolRes = await api(
+      "GET",
+      `/hrm/me/holidays?from=${today}&to=${addDays(today, 20)}`,
+      { token: e4.token },
+    );
+    eq(e4HolRes.status, 200, "E4 self holidays for calendar expectations");
+    const holidaySet = new Set<string>(
+      (e4HolRes.data.holidays as any[]).map((h) => String(h.holiday_date).slice(0, 10)),
+    );
+    const specialSet = new Set<string>(
+      (e4HolRes.data.special_working_days as any[]).map((d) => String(d.work_date).slice(0, 10)),
+    );
+    const calFutureWork = e4Calendar.data.days.filter(
+      (d: any) =>
+        d.date > today &&
+        !holidaySet.has(d.date) &&
+        (e4FinalWorkingDays.includes(weekdayOfDate(d.date)) || specialSet.has(d.date)),
+    );
+    truthy(calFutureWork.length > 0, "E4 has future working days dynamically resolved");
+    truthy(
+      calFutureWork.every(
+        (d: any) => d.selectable === true && d.schedule && d.schedule.source === "weekly_pattern" && d.schedule.schedule_id === null,
+      ),
+      "dynamic calendar returns expected shift without creating rows",
+    );
+    const e4CalendarOff = e4Calendar.data.days.filter(
+      (d: any) =>
+        d.date > today &&
+        !holidaySet.has(d.date) &&
+        !specialSet.has(d.date) &&
+        !e4FinalWorkingDays.includes(weekdayOfDate(d.date)),
+    );
+    truthy(e4CalendarOff.length > 0, "E4 has weekly off days in range");
+    truthy(
+      e4CalendarOff.every((d: any) => d.selectable === false && d.reason === "weekly_off"),
+      "calendar disables weekly off days",
+    );
+    const calHoliday = e4Calendar.data.days.find((d: any) => holidaySet.has(d.date) && d.date > today);
+    if (calHoliday) {
+      eq(calHoliday.selectable, false, "holiday disabled on exchange calendar");
+      eq(calHoliday.reason, "holiday", "holiday calendar reason");
+    }
+    const e4RowsAfterCalendar = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1",
+      [e4.employeeId],
+    );
+    eq(e4RowsAfterCalendar.rows[0].count, 0, "opening exchange calendar creates no schedule rows");
 
     // Off-day clock-in is rejected according to the updated personal pattern.
     const offDay = await api("POST", "/hrm/me/attendance/clock-in", {
@@ -1040,12 +1463,25 @@ async function main() {
       num(e4Dash.data.monthly_attendance.worked_seconds) >= e4ExpectedWorked,
       "E4 dashboard totals worked seconds",
     );
-    const e4DashSchedules = (e4Dash.data.upcoming_schedules as any[])
-      .filter((s) => s.work_date !== today);
+    eq(e4Dash.data.today_schedule ?? null, null, "E4 dashboard has no today schedule on off day");
+    const e4DashSchedules = e4Dash.data.upcoming_schedules as any[];
+    truthy(e4DashSchedules.length > 0, "E4 dashboard shows derived upcoming working days");
     truthy(
-      e4DashSchedules.every((s) => e4FinalWorkingDays.includes(weekdayOfDate(String(s.work_date).slice(0, 10)))),
-      "E4 dashboard upcoming schedules follow updated working days",
+      e4DashSchedules.every(
+        (s) =>
+          s.is_derived === true &&
+          String(s.id).startsWith("derived-") &&
+          s.source === "weekly_pattern" &&
+          s.work_date !== today &&
+          e4FinalWorkingDays.includes(weekdayOfDate(String(s.work_date).slice(0, 10))),
+      ),
+      "E4 dashboard upcoming schedules are derived (not persisted rows) matching updated working days",
     );
+    const e4RowsDash = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE employee_id = $1",
+      [e4.employeeId],
+    );
+    eq(e4RowsDash.rows[0].count, 0, "dashboard never materialises schedule rows");
   });
 
   // =========================================================================
@@ -1165,6 +1601,29 @@ async function main() {
   });
 
   await scenario(7, "Leave approval/rejection updates attendance, balances and cancellation cleans up", async () => {
+    // Ensure the latest policy for March 2026 has the weekend pattern this
+    // scenario asserts on, regardless of live admin-created policies.
+    const earlyPolicy = await api("POST", "/hrm/payroll/policies", {
+      token: adminToken,
+      body: {
+        effective_from: "2026-01-01",
+        currency: "BDT",
+        late_grace_minutes: 10,
+        early_leave_grace_minutes: 10,
+        late_penalty_amount: 100,
+        early_leave_penalty_amount: 0,
+        late_free_occurrences: 1,
+        absence_penalty_multiplier: 1,
+        unpaid_leave_penalty_multiplier: 1,
+        overtime_multiplier: 1.5,
+        weekly_off_days: [5, 6],
+        standard_workday_minutes: 480,
+        net_pay_floor_zero: true,
+        late_deduction_method: "per_minute",
+        notes: `E2E early policy ${RUN_ID}`,
+      },
+    });
+    eq(earlyPolicy.status, 201, "create deterministic payroll policy for leave sync");
     const e2Reject = await api("PATCH", `/hrm/leave-requests/${e2RejectedLeaveId}/reject`, {
       token: adminToken,
       body: { decision_note: "E2E rejected leave" },
@@ -1339,18 +1798,35 @@ async function main() {
   ];
   let febPrepError: Error | null = null;
   try {
-    const bulk = async (employeeId: string, workDates: string[]) => {
-      const res = await api("POST", "/hrm/schedules/bulk", {
-        token: adminToken,
-        body: { employee_ids: [employeeId], shift_id: dayShiftId, work_dates: workDates },
-      });
-      eq(res.status, 201, "bulk schedule");
-      eq(res.data.created, workDates.length, "bulk schedule created count");
-      return res.data;
+    // Historical February 2026 assignments are seeded as legacy snapshot-less
+    // roster rows (the bulk schedule API is permanently disabled now). They stay
+    // valid explicit rows for payroll/attendance resolution.
+    const seedLegacyRows = async (employeeId: string, workDates: string[]) => {
+      for (const date of workDates) {
+        await query(
+          `INSERT INTO employee_schedules
+             (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status)
+           VALUES ($1, $2, $3::date, $4, $5, 'assigned')
+           ON CONFLICT DO NOTHING`,
+          [
+            employeeId,
+            dayShiftId,
+            date,
+            `${date}T09:00:00+06:00`,
+            `${date}T17:00:00+06:00`,
+          ],
+        );
+      }
+      const { rows } = await query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM employee_schedules
+         WHERE employee_id = $1 AND work_date = ANY($2::date[]) AND shift_exchange_request_id IS NULL`,
+        [employeeId, workDates],
+      );
+      eq(rows[0].count, workDates.length, `legacy Feb rows seeded (${workDates.length})`);
     };
-    await bulk(ctx.emp.e1.employeeId, e1FebScheduled);
-    await bulk(ctx.emp.e2.employeeId, e2FebScheduled);
-    await bulk(ctx.emp.e3.employeeId, e3FebScheduled);
+    await seedLegacyRows(ctx.emp.e1.employeeId, e1FebScheduled);
+    await seedLegacyRows(ctx.emp.e2.employeeId, e2FebScheduled);
+    await seedLegacyRows(ctx.emp.e3.employeeId, e3FebScheduled);
 
     const createAtt = async (
       employeeId: string,
@@ -1420,6 +1896,8 @@ async function main() {
         other_allowances: 0,
         currency: "BDT",
         change_type: "increment",
+        designation: "Software Engineer",
+        department: "Engineering",
         reason: "E2E annual increment",
       },
     });
@@ -1926,12 +2404,17 @@ async function main() {
   });
 
   // =========================================================================
-  // Scenarios 8, 9, 10 — Shift exchange request, schedule swap, payroll safety
+  // Scenarios 8, 9, 10 — Same-date shift exchange flow, confirmed assignments
+  // and payroll safety
   // =========================================================================
   let approvedExchangeId = "";
-  let e1D1ScheduleId = "";
-  let e2D2ScheduleId = "";
+  let approvedE1ScheduleId = "";
+  let approvedE2ScheduleId = "";
+  let e1D1LegacyId = "";
+  let e2D1LegacyId = "";
   let nextRunId = "";
+
+  const fullTimeLabel = "Full-time";
 
   await scenario(8, "Shift exchange request uses secure single-use email tokens with account binding", async () => {
     const e1 = ctx.emp.e1;
@@ -1955,41 +2438,175 @@ async function main() {
       "E3 /auth/me reflects approver permission",
     );
 
-    const s1 = await api("POST", "/hrm/schedules", {
-      token: adminToken,
-      body: { employee_id: e1.employeeId, shift_id: dayShiftId, work_date: D1 },
+    // Same-date exchange setup: E1 day shift (09:00-17:00) and E2 evening
+    // shift (13:00-21:00) on D1 overlap between 13:00 and 17:00.
+    e1D1LegacyId = await seedLegacySchedule(e1.employeeId, dayShiftId, D1, "09:00", "17:00");
+    e2D1LegacyId = await seedLegacySchedule(e2.employeeId, eveningShiftId, D1, "13:00", "21:00");
+
+    // Availability is dynamic: no rows are generated by listing or selection.
+    const colleagues = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${D1}`,
+      { token: e1.token },
+    );
+    eq(colleagues.status, 200, "E1 lists available colleagues for D1");
+    eq(
+      String(colleagues.data.requester_schedule.shift_id),
+      dayShiftId,
+      "requester schedule is E1 day shift",
+    );
+    eq(colleagues.data.requester_schedule.employment_type_label, fullTimeLabel, "requester shift type label");
+    eq(
+      new Date(colleagues.data.requester_schedule.scheduled_start).getTime(),
+      new Date(`${D1}T09:00:00+06:00`).getTime(),
+      "requester shift start snapshot",
+    );
+    eq(
+      new Date(colleagues.data.requester_schedule.scheduled_end).getTime(),
+      new Date(`${D1}T17:00:00+06:00`).getTime(),
+      "requester shift end snapshot",
+    );
+    const e2Candidate = (colleagues.data.colleagues as any[]).find(
+      (c) => c.employee_id === e2.employeeId,
+    );
+    truthy(e2Candidate, "E2 listed as available overlapping colleague");
+    eq(e2Candidate.schedule.shift_id, eveningShiftId, "E2 candidate shift is evening shift");
+    eq(e2Candidate.schedule.employment_type_label, fullTimeLabel, "E2 candidate shift type label");
+    eq(
+      new Date(e2Candidate.schedule.scheduled_start).getTime(),
+      new Date(`${D1}T13:00:00+06:00`).getTime(),
+      "E2 candidate shift start snapshot",
+    );
+    eq(
+      new Date(e2Candidate.schedule.scheduled_end).getTime(),
+      new Date(`${D1}T21:00:00+06:00`).getTime(),
+      "E2 candidate shift end snapshot",
+    );
+    truthy(
+      !(colleagues.data.colleagues as any[]).some((c) => c.employee_id === e3.employeeId),
+      "E3 without a schedule on D1 is not listed",
+    );
+
+    const colleagueDetail = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${e2.employeeId}?work_date=${D1}`,
+      { token: e1.token },
+    );
+    eq(colleagueDetail.status, 200, "E1 selects E2 and auto-loads shift detail");
+    eq(colleagueDetail.data.employee.id, e2.employeeId, "colleague detail employee id");
+    eq(colleagueDetail.data.employee.full_name, `E2E Employee Two ${RUN_ID}`, "colleague detail name");
+    eq(colleagueDetail.data.schedule.shift_id, eveningShiftId, "colleague detail shift id");
+    eq(
+      String(colleagueDetail.data.schedule.shift_name),
+      `E2E Evening ${RUN_ID}`,
+      "colleague detail shift name",
+    );
+    eq(
+      new Date(colleagueDetail.data.schedule.scheduled_start).getTime(),
+      new Date(`${D1}T13:00:00+06:00`).getTime(),
+      "colleague detail start matches date-specific shift",
+    );
+    eq(
+      new Date(colleagueDetail.data.schedule.scheduled_end).getTime(),
+      new Date(`${D1}T21:00:00+06:00`).getTime(),
+      "colleague detail end matches date-specific shift",
+    );
+    eq(num(colleagueDetail.data.schedule.break_minutes), 0, "colleague detail break snapshot");
+    eq(colleagueDetail.data.schedule.source, "explicit", "colleague detail explicit schedule source");
+
+    // Opening the form, selecting a date, listing colleagues and loading a
+    // colleague detail must never materialise schedule rows.
+    const rowsAfterSelect = await query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM employee_schedules
+       WHERE work_date = $1::date AND employee_id = ANY($2::uuid[])`,
+      [D1, [e1.employeeId, e2.employeeId, e3.employeeId]],
+    );
+    eq(rowsAfterSelect.rows[0].count, 2, "only the two seeded legacy rows exist on D1");
+
+    // Self serve wrong combinations of date / target are validated server-side.
+    const todayAttempt = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: today, target_employee_id: e2.employeeId },
     });
-    eq(s1.status, 201, "create E1 schedule on D1");
-    e1D1ScheduleId = s1.data.schedule.id;
-    const s2 = await api("POST", "/hrm/schedules", {
-      token: adminToken,
-      body: { employee_id: e2.employeeId, shift_id: eveningShiftId, work_date: D2 },
+    eq(todayAttempt.status, 400, "exchange for today rejected");
+    const pastAttempt = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: addDays(today, -1), target_employee_id: e2.employeeId },
     });
-    eq(s2.status, 201, "create E2 schedule on D2");
-    e2D2ScheduleId = s2.data.schedule.id;
+    eq(pastAttempt.status, 400, "exchange for past date rejected");
+    const selfAttempt = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: D1, target_employee_id: e1.employeeId },
+    });
+    eq(selfAttempt.status, 400, "exchange with self rejected");
 
     const req = await api("POST", "/hrm/me/shift-exchanges", {
       token: e1.token,
       body: {
-        requester_schedule_id: e1D1ScheduleId,
-        target_schedule_id: e2D2ScheduleId,
+        work_date: D1,
         target_employee_id: e2.employeeId,
         requester_note: "E2E swap request",
       },
     });
-    eq(req.status, 201, "E1 creates shift exchange request");
+    eq(req.status, 201, "E1 creates same-date shift exchange request");
     eq(req.data.request.status, "pending_target", "exchange pending_target");
     approvedExchangeId = req.data.request.id;
+    const reqRow = req.data.request;
+    eq(String(reqRow.work_date).slice(0, 10), D1, "request snapshots work_date");
+    eq(reqRow.requester_shift_name, `E2E Day ${RUN_ID}`, "request snapshots requester shift name");
+    eq(reqRow.target_shift_name, `E2E Evening ${RUN_ID}`, "request snapshots target shift name");
+    eq(reqRow.requester_employment_type, "full_time", "request snapshots requester employment type");
+    eq(reqRow.target_employment_type, "full_time", "request snapshots target employment type");
+    eq(
+      new Date(reqRow.requester_scheduled_start).getTime(),
+      new Date(`${D1}T09:00:00+06:00`).getTime(),
+      "request snapshots requester start",
+    );
+    eq(
+      new Date(reqRow.requester_scheduled_end).getTime(),
+      new Date(`${D1}T17:00:00+06:00`).getTime(),
+      "request snapshots requester end",
+    );
+    eq(
+      new Date(reqRow.target_scheduled_start).getTime(),
+      new Date(`${D1}T13:00:00+06:00`).getTime(),
+      "request snapshots target start",
+    );
+    eq(
+      new Date(reqRow.target_scheduled_end).getTime(),
+      new Date(`${D1}T21:00:00+06:00`).getTime(),
+      "request snapshots target end",
+    );
+    eq(num(reqRow.requester_break_minutes), 0, "request snapshots requester break");
+    eq(num(reqRow.target_break_minutes), 0, "request snapshots target break");
+    eq(reqRow.requester_crosses_midnight, false, "request snapshots requester crosses flag");
+    eq(reqRow.target_crosses_midnight, false, "request snapshots target crosses flag");
+
+    // Creating a request creates no schedule rows yet.
+    const rowsAfterRequest = await query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM employee_schedules
+       WHERE work_date = $1::date AND shift_exchange_request_id IS NOT NULL`,
+      [D1],
+    );
+    eq(rowsAfterRequest.rows[0].count, 0, "pending exchange creates no schedule rows");
 
     const conflict = await api("POST", "/hrm/me/shift-exchanges", {
       token: e1.token,
-      body: {
-        requester_schedule_id: e1D1ScheduleId,
-        target_schedule_id: e2D2ScheduleId,
-        target_employee_id: e2.employeeId,
-      },
+      body: { work_date: D1, target_employee_id: e2.employeeId },
     });
-    eq(conflict.status, 409, "duplicate open exchange involving same shifts rejected");
+    eq(conflict.status, 409, "duplicate open exchange involving same employees/date rejected");
+
+    // Calendar marks the date as busy while the request is pending.
+    const monthCal = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?month=${D1.slice(0, 7)}`,
+      { token: e1.token },
+    );
+    eq(monthCal.status, 200, "calendar month query");
+    const calD1 = (monthCal.data.days as any[]).find((d) => d.date === D1);
+    truthy(calD1, "D1 present in month calendar");
+    eq(calD1.selectable, false, "D1 disabled while exchange pending");
+    eq(calD1.reason, "existing_exchange", "D1 reason existing_exchange");
 
     const targetToken = await notificationToken(e2.token, "hrm_shift_exchange_requested");
     truthy(/^[a-f0-9]{64}$/i.test(targetToken), "target token format");
@@ -2005,6 +2622,17 @@ async function main() {
     eq(preview.status, 200, "target previews token");
     eq(preview.data.token_context.recipient_type, "target", "preview recipient type target");
     eq(preview.data.token_context.request_status, "pending_target", "preview request status pending_target");
+    eq(String(preview.data.request.work_date).slice(0, 10), D1, "preview shows exchange date");
+    eq(
+      preview.data.request.requester_shift_name,
+      `E2E Day ${RUN_ID}`,
+      "preview shows requester snapshot shift name",
+    );
+    eq(
+      preview.data.request.target_shift_name,
+      `E2E Evening ${RUN_ID}`,
+      "preview shows target snapshot shift name",
+    );
 
     const targetApprove = await api("POST", `/hrm/shift-tokens/${targetToken}/respond`, {
       token: e2.token,
@@ -2049,22 +2677,14 @@ async function main() {
     });
     eq(reuseApprover.status, 410, "used approver token rejected");
 
-    // Cancel flow revokes outstanding target token.
-    const s3 = await api("POST", "/hrm/schedules", {
-      token: adminToken,
-      body: { employee_id: e1.employeeId, shift_id: dayShiftId, work_date: D3 },
-    });
-    eq(s3.status, 201, "create E1 D3 schedule");
-    const s4 = await api("POST", "/hrm/schedules", {
-      token: adminToken,
-      body: { employee_id: e2.employeeId, shift_id: eveningShiftId, work_date: D4 },
-    });
-    eq(s4.status, 201, "create E2 D4 schedule");
+    // Cancel flow on D2 revokes the outstanding target token and leaves no
+    // schedule rows behind once the throwaway legacy rows are removed.
+    const e1D2LegacyId = await seedLegacySchedule(e1.employeeId, dayShiftId, D2, "09:00", "17:00");
+    const e2D2LegacyId = await seedLegacySchedule(e2.employeeId, eveningShiftId, D2, "13:00", "21:00");
     const req2 = await api("POST", "/hrm/me/shift-exchanges", {
       token: e1.token,
       body: {
-        requester_schedule_id: s3.data.schedule.id,
-        target_schedule_id: s4.data.schedule.id,
+        work_date: D2,
         target_employee_id: e2.employeeId,
         requester_note: "E2E cancel request",
       },
@@ -2079,15 +2699,21 @@ async function main() {
     eq(cancelReq.data.request.status, "cancelled", "cancel flow status cancelled");
     const previewCancelled = await api("GET", `/hrm/shift-tokens/${cancelToken}`, { token: e2.token });
     eq(previewCancelled.status, 410, "cancelled exchange token revoked");
-    // These throwaway schedules were only created for the cancel flow; cancel
-    // them so they do not affect next-month payroll expectations in scenario 10.
-    const cancelS3 = await api("DELETE", `/hrm/schedules/${s3.data.schedule.id}`, { token: adminToken });
-    eq(cancelS3.status, 200, "cancel unused E1 D3 schedule");
-    const cancelS4 = await api("DELETE", `/hrm/schedules/${s4.data.schedule.id}`, { token: adminToken });
-    eq(cancelS4.status, 200, "cancel unused E2 D4 schedule");
+    const cancelAgain = await api("PATCH", `/hrm/me/shift-exchanges/${req2.data.request.id}/cancel`, {
+      token: e1.token,
+      body: { reason: "Again" },
+    });
+    eq(cancelAgain.status, 409, "cancelled exchange cannot be cancelled again");
+    await query(
+      `UPDATE shift_exchange_requests
+       SET requester_schedule_id = NULL, target_schedule_id = NULL
+       WHERE id = $1`,
+      [req2.data.request.id],
+    );
+    await deleteSchedulesById([e1D2LegacyId, e2D2LegacyId]);
   });
 
-  await scenario(9, "Approved exchange swaps schedules ownership and shifts", async () => {
+  await scenario(9, "Approved exchange creates only the exchanged-date records for the correct employees", async () => {
     const e1 = ctx.emp.e1;
     const e2 = ctx.emp.e2;
     if (!approvedExchangeId) throw new Error("No approved exchange from scenario 8");
@@ -2100,64 +2726,159 @@ async function main() {
     truthy(detail.data.request.target_responded_at, "target responded flag");
     truthy(detail.data.request.approver_decided_at, "approver decided flag");
 
+    // Legacy rows are marked swapped (verified via DB, not the recorded list).
+    const legacyRows = await query<{ id: string; status: string }>(
+      "SELECT id, status FROM employee_schedules WHERE id = ANY($1::uuid[]) ORDER BY id",
+      [[e1D1LegacyId, e2D1LegacyId]],
+    );
+    eq(legacyRows.rows.length, 2, "both legacy rows still exist historically");
+    truthy(
+      legacyRows.rows.every((r) => r.status === "swapped"),
+      "original legacy assignments marked swapped",
+    );
+
+    // Exactly one exchange-linked row per employee on the exchanged date.
+    const exRows = await query<any>(
+      `SELECT * FROM employee_schedules
+       WHERE shift_exchange_request_id = $1
+       ORDER BY employee_id ASC`,
+      [approvedExchangeId],
+    );
+    eq(exRows.rows.length, 2, "exactly two exchange schedule rows created");
+    const e1Ex = exRows.rows.find((r) => r.employee_id === e1.employeeId);
+    const e2Ex = exRows.rows.find((r) => r.employee_id === e2.employeeId);
+    truthy(e1Ex && e2Ex, "one exchange row per employee");
+    approvedE1ScheduleId = e1Ex.id;
+    approvedE2ScheduleId = e2Ex.id;
+    eq(String(e1Ex.work_date).slice(0, 10), D1, "E1 exchange row on exchanged date");
+    eq(String(e2Ex.work_date).slice(0, 10), D1, "E2 exchange row on exchanged date");
+    eq(e1Ex.shift_id, eveningShiftId, "E1 exchange row uses E2 evening shift");
+    eq(e2Ex.shift_id, dayShiftId, "E2 exchange row uses E1 day shift");
+    eq(e1Ex.status, "assigned", "E1 exchange row active assignment");
+    eq(e2Ex.status, "assigned", "E2 exchange row active assignment");
+    eq(
+      new Date(e1Ex.scheduled_start).getTime(),
+      new Date(`${D1}T13:00:00+06:00`).getTime(),
+      "E1 exchange start matches E2 shift",
+    );
+    eq(
+      new Date(e1Ex.scheduled_end).getTime(),
+      new Date(`${D1}T21:00:00+06:00`).getTime(),
+      "E1 exchange end matches E2 shift",
+    );
+    eq(
+      new Date(e2Ex.scheduled_start).getTime(),
+      new Date(`${D1}T09:00:00+06:00`).getTime(),
+      "E2 exchange start matches E1 shift",
+    );
+    eq(
+      new Date(e2Ex.scheduled_end).getTime(),
+      new Date(`${D1}T17:00:00+06:00`).getTime(),
+      "E2 exchange end matches E1 shift",
+    );
+    eq(num(e1Ex.break_minutes), 0, "E1 exchange snapshots target break");
+    eq(num(e2Ex.break_minutes), 0, "E2 exchange snapshots requester break");
+    eq(e1Ex.crosses_midnight, false, "E1 exchange snapshots target crosses flag");
+    eq(e2Ex.crosses_midnight, false, "E2 exchange snapshots requester crosses flag");
+
+    // No other rows were generated on D2 or any other date.
+    const activeRowsD1 = await query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM employee_schedules
+       WHERE work_date = $1::date AND status IN ('assigned','worked','attempt','absent')`,
+      [D1],
+    );
+    eq(activeRowsD1.rows[0].count, 2, "only the two confirmed exchange rows are active on D1");
+
+    // Recorded-only self lists: exchange row appears, swapped legacy row does not.
     const e1Schedules = await api("GET", `/hrm/me/schedules?from=${D1}&to=${D2}`, { token: e1.token });
-    eq(e1Schedules.status, 200, "E1 schedules D1..D2");
-    eq(e1Schedules.data.schedules.length, 1, "E1 only has the received D2 shift");
-    eq(String(e1Schedules.data.schedules[0].work_date).slice(0, 10), D2, "E1 now works D2");
-    eq(e1Schedules.data.schedules[0].shift_id, eveningShiftId, "E1 received E2's evening shift");
-    eq(e1Schedules.data.schedules[0].status, "scheduled", "new E1 schedule is active");
+    eq(e1Schedules.status, 200, "E1 recorded schedules D1..D2");
+    eq(e1Schedules.data.schedules.length, 1, "E1 recorded list has only the exchange row");
+    const e1Row = e1Schedules.data.schedules[0];
+    eq(e1Row.id, approvedE1ScheduleId, "E1 recorded row id is exchange row");
+    eq(String(e1Row.work_date).slice(0, 10), D1, "E1 recorded row date D1");
+    eq(e1Row.shift_id, eveningShiftId, "E1 recorded row shift is evening");
+    eq(e1Row.status, "assigned", "E1 recorded exchange row status assigned");
+    eq(e1Row.source, "exchange", "E1 recorded row source exchange");
+    eq(e1Row.is_derived, false, "E1 recorded row is persisted not derived");
+    eq(e1Row.shift_exchange_request_id, approvedExchangeId, "E1 row linked to exchange transaction");
+    eq(num(e1Row.break_minutes), 0, "E1 recorded row snapshot break");
+    eq(e1Row.crosses_midnight, false, "E1 recorded row snapshot crosses flag");
 
     const e2Schedules = await api("GET", `/hrm/me/schedules?from=${D1}&to=${D2}`, { token: e2.token });
-    eq(e2Schedules.status, 200, "E2 schedules D1..D2");
-    eq(e2Schedules.data.schedules.length, 1, "E2 only has the received D1 shift");
-    eq(String(e2Schedules.data.schedules[0].work_date).slice(0, 10), D1, "E2 now works D1");
-    eq(e2Schedules.data.schedules[0].shift_id, dayShiftId, "E2 received E1's day shift");
-    eq(e2Schedules.data.schedules[0].status, "scheduled", "new E2 schedule is active");
+    eq(e2Schedules.status, 200, "E2 recorded schedules D1..D2");
+    eq(e2Schedules.data.schedules.length, 1, "E2 recorded list has only the exchange row");
+    const e2Row = e2Schedules.data.schedules[0];
+    eq(e2Row.id, approvedE2ScheduleId, "E2 recorded row id is exchange row");
+    eq(String(e2Row.work_date).slice(0, 10), D1, "E2 recorded row date D1");
+    eq(e2Row.shift_id, dayShiftId, "E2 recorded row shift is day shift");
+    eq(e2Row.status, "assigned", "E2 recorded exchange row status assigned");
+    eq(e2Row.source, "exchange", "E2 recorded row source exchange");
+    eq(e2Row.shift_exchange_request_id, approvedExchangeId, "E2 row linked to exchange transaction");
 
+    // Admin recorded-only list mirrors the exchange rows and excludes swapped rows.
     const e1All = await api(
       "GET",
       `/hrm/schedules?employee_id=${e1.employeeId}&from=${D1}&to=${D2}&limit=10`,
       { token: adminToken },
     );
-    eq(e1All.status, 200, "admin schedules for E1");
-    eq(e1All.data.schedules.length, 2, "E1 has swapped-away + new schedule");
-    const e1Old = e1All.data.schedules.find((s: any) => s.id === e1D1ScheduleId);
-    truthy(e1Old && e1Old.status === "swapped", "original E1 schedule marked swapped");
-    const e1New = e1All.data.schedules.find((s: any) => s.id !== e1D1ScheduleId);
-    eq(e1New.shift_id, eveningShiftId, "E1 new schedule has target shift");
-    eq(String(e1New.work_date).slice(0, 10), D2, "E1 new schedule date is target date");
-
+    eq(e1All.status, 200, "admin recorded schedules for E1");
+    eq(e1All.data.schedules.length, 1, "admin list shows only E1 exchange row");
+    eq(e1All.data.schedules[0].id, approvedE1ScheduleId, "admin E1 row is exchange row");
     const e2All = await api(
       "GET",
       `/hrm/schedules?employee_id=${e2.employeeId}&from=${D1}&to=${D2}&limit=10`,
       { token: adminToken },
     );
-    eq(e2All.status, 200, "admin schedules for E2");
-    eq(e2All.data.schedules.length, 2, "E2 has swapped-away + new schedule");
-    const e2Old = e2All.data.schedules.find((s: any) => s.id === e2D2ScheduleId);
-    truthy(e2Old && e2Old.status === "swapped", "original E2 schedule marked swapped");
-    const e2New = e2All.data.schedules.find((s: any) => s.id !== e2D2ScheduleId);
-    eq(e2New.shift_id, dayShiftId, "E2 new schedule has requester shift");
-    eq(String(e2New.work_date).slice(0, 10), D1, "E2 new schedule date is requester date");
+    eq(e2All.status, 200, "admin recorded schedules for E2");
+    eq(e2All.data.schedules.length, 1, "admin list shows only E2 exchange row");
+    eq(e2All.data.schedules[0].id, approvedE2ScheduleId, "admin E2 row is exchange row");
+
+    // Confirmed exchange rows are managed by the exchange workflow only.
+    const editExchange = await api("PATCH", `/hrm/schedules/${approvedE1ScheduleId}`, {
+      token: adminToken,
+      body: { shift_id: dayShiftId },
+    });
+    eq(editExchange.status, 409, "confirmed exchange schedule cannot be edited");
+    const cancelExchange = await api("DELETE", `/hrm/schedules/${approvedE1ScheduleId}`, {
+      token: adminToken,
+    });
+    eq(cancelExchange.status, 409, "confirmed exchange schedule cannot be cancelled directly");
+
+    // A future legacy row (pre-generation era) is hidden from recorded-only views.
+    const futureLegacyId = await seedLegacySchedule(e2.employeeId, dayShiftId, D3, "09:00", "17:00");
+    const e2FutureAdmin = await api(
+      "GET",
+      `/hrm/schedules?employee_id=${e2.employeeId}&from=${D3}&to=${D3}&limit=10`,
+      { token: adminToken },
+    );
+    eq(e2FutureAdmin.status, 200, "admin list future legacy date");
+    eq(e2FutureAdmin.data.schedules.length, 0, "recorded-only admin list hides future non-exchange rows");
+    const e2FutureSelf = await api("GET", `/hrm/me/schedules?from=${D3}&to=${D3}`, { token: e2.token });
+    eq(e2FutureSelf.status, 200, "self list future legacy date");
+    eq(e2FutureSelf.data.schedules.length, 0, "recorded-only self list hides future non-exchange rows");
+    await deleteSchedulesById([futureLegacyId]);
   });
 
   await scenario(10, "Approved shift exchange causes no incorrect late or absence deduction in payroll", async () => {
     if (!approvedExchangeId) throw new Error("No approved exchange from scenario 8");
     if (!policyId) throw new Error("No test policy from scenario 5");
 
-    // Attendance on the newly received shifts only.
+    // Attendance on the exchanged assignments: E1 works E2's evening shift,
+    // E2 works E1's day shift. Attendance is linked to the existing exchange
+    // rows and updates their outcome status without creating new schedules.
     const att1 = await api("POST", "/hrm/attendance", {
       token: adminToken,
       body: {
         employee_id: ctx.emp.e1.employeeId,
-        work_date: D2,
-        clock_in_at: `${D2}T13:00:00+06:00`,
-        clock_out_at: `${D2}T21:00:00+06:00`,
+        work_date: D1,
+        clock_in_at: `${D1}T13:00:00+06:00`,
+        clock_out_at: `${D1}T21:00:00+06:00`,
       },
     });
-    eq(att1.status, 201, "create E1 attendance on received D2 evening shift");
-    eq(att1.data.record.status, "present", "E1 D2 attendance present");
-    eq(num(att1.data.record.late_minutes), 0, "E1 D2 attendance on-time");
+    eq(att1.status, 201, "create E1 attendance on received D1 evening shift");
+    eq(att1.data.record.status, "present", "E1 D1 attendance present");
+    eq(num(att1.data.record.late_minutes), 0, "E1 D1 attendance on-time");
+    eq(att1.data.record.schedule_id, approvedE1ScheduleId, "E1 attendance linked to exchange schedule");
     const att2 = await api("POST", "/hrm/attendance", {
       token: adminToken,
       body: {
@@ -2170,6 +2891,27 @@ async function main() {
     eq(att2.status, 201, "create E2 attendance on received D1 day shift");
     eq(att2.data.record.status, "present", "E2 D1 attendance present");
     eq(num(att2.data.record.late_minutes), 0, "E2 D1 attendance on-time");
+    eq(att2.data.record.schedule_id, approvedE2ScheduleId, "E2 attendance linked to exchange schedule");
+
+    const statusesAfterWork = await query<{ id: string; status: string }>(
+      "SELECT id, status FROM employee_schedules WHERE id = ANY($1::uuid[])",
+      [[approvedE1ScheduleId, approvedE2ScheduleId]],
+    );
+    for (const row of statusesAfterWork.rows) {
+      eq(row.status, "worked", `exchange schedule ${row.id} marked worked after full shift`);
+    }
+    const rowCountsD1 = await fetchScheduleRowsForEmployeeDate(ctx.emp.e1.employeeId, D1);
+    eq(rowCountsD1.length, 2, "E1 has legacy swapped row + one exchange row only");
+    eq(
+      rowCountsD1.filter((r) => r.status === "swapped").length,
+      1,
+      "E1 legacy row remains swapped",
+    );
+    eq(
+      rowCountsD1.filter((r) => r.shift_exchange_request_id === approvedExchangeId).length,
+      1,
+      "attendance creates no additional exchange schedule row for E1",
+    );
 
     const runRes = await api("POST", "/hrm/payroll/runs", {
       token: adminToken,
@@ -2186,28 +2928,37 @@ async function main() {
     eq(calc.status, 200, "calculate next-month run");
     const items = calc.data.items;
 
-    for (const [key, expectedDate, swappedDate, expectedGross] of [
-      ["e1", D2, D1, 120000],
-      ["e2", D1, D2, 48000],
+    for (const [key, expectedDate, expectedGross] of [
+      ["e1", D1, 120000],
+      ["e2", D1, 48000],
     ] as const) {
       const item = findItem(items, ctx.emp[key].employeeId);
       const breakdown = item.calculation_breakdown;
-      eq(num(item.scheduled_days), 1, `${key} scheduled days after swap`);
+      eq(num(item.scheduled_days), 1, `${key} scheduled days after same-date exchange`);
       eq(num(item.present_days), 1, `${key} present days`);
-      eq(num(item.absent_days), 0, `${key} zero absences after approved swap`);
+      eq(num(item.absent_days), 0, `${key} zero absences after approved exchange`);
       eq(num(item.late_count), 0, `${key} zero late occurrences`);
       eq(num(item.late_deduction), 0, `${key} zero late deduction`);
       eq(num(item.absence_deduction), 0, `${key} zero absence deduction`);
       eq(num(item.total_deductions), 0, `${key} zero total deductions`);
       eq(num(item.gross_salary), expectedGross, `${key} gross per effective salary revision`);
       eq(num(item.net_pay), expectedGross, `${key} net equals gross with no deductions`);
-      eq(num(breakdown.counts.swappedAwayDays), 1, `${key} swapped-away day tracked`);
+      eq(num(breakdown.counts.swappedAwayDays), 0, `${key} exchanged day tracked as scheduled, not swapped away`);
       truthy(num(breakdown.counts.notScheduledDays) > 0, `${key} unscheduled calendar days ignored`);
       eq(breakdown.counts.expectedDaysSource, "employee_schedule", `${key} expected days source`);
       const days = breakdown.days as Array<{ date: string; kind: string }>;
-      truthy(days.some((d) => d.date === swappedDate && d.kind === "shift_exchanged"), `${key} swapped-away date marked shift_exchanged`);
-      truthy(days.some((d) => d.date === expectedDate && d.kind === "present"), `${key} received shift date present`);
-      truthy(!days.some((d) => d.date === expectedDate && d.kind === "absent"), `${key} received date not absent`);
+      truthy(
+        days.some((d) => d.date === expectedDate && d.kind === "present"),
+        `${key} exchanged date marked present`,
+      );
+      truthy(
+        !days.some((d) => d.kind === "shift_exchanged"),
+        `${key} exchanged date not treated as swapped-away day`,
+      );
+      truthy(
+        !days.some((d) => d.date === expectedDate && d.kind === "absent"),
+        `${key} exchanged date not absent`,
+      );
     }
 
     const cancel = await api("POST", `/hrm/payroll/runs/${nextRunId}/cancel`, { token: adminToken });
@@ -2759,6 +3510,2090 @@ async function main() {
 
     const employeeCart = await api("GET", "/cart", { token: ctx.emp.e1.token });
     eq(employeeCart.status, 403, "employee accounts cannot use customer cart");
+  });
+
+  // =========================================================================
+  // Recurring-pattern / same-date exchange / daily post-day job scenarios
+  // =========================================================================
+  const allWeekdays = [0, 1, 2, 3, 4, 5, 6];
+  const cleanWindow: string[] = [];
+  {
+    let cursor = addDays(today, 80);
+    let guard = 0;
+    while (cleanWindow.length < 24 && guard < 500) {
+      const { rows } = await query<{ busy: boolean }>(
+        `SELECT (
+           EXISTS (SELECT 1 FROM employee_schedules WHERE work_date = $1::date)
+           OR EXISTS (SELECT 1 FROM hrm_daily_schedule_runs WHERE work_date = $1::date)
+           OR EXISTS (SELECT 1 FROM holidays WHERE holiday_date = $1::date)
+           OR EXISTS (SELECT 1 FROM special_working_days WHERE work_date = $1::date)
+           OR EXISTS (SELECT 1 FROM leave_requests
+                      WHERE start_date <= $1::date AND end_date >= $1::date
+                        AND status IN ('pending','approved'))
+           OR EXISTS (SELECT 1 FROM shift_exchange_requests WHERE work_date = $1::date)
+           OR EXISTS (SELECT 1 FROM attendance_records WHERE work_date = $1::date)
+         ) AS busy`,
+        [cursor],
+      );
+      if (rows[0]?.busy) cleanWindow.length = 0;
+      else cleanWindow.push(cursor);
+      cursor = addDays(cursor, 1);
+      guard += 1;
+    }
+    if (cleanWindow.length < 24) {
+      throw new Error("Could not find 24 consecutive clean calendar dates for schedule tests");
+    }
+  }
+  const W = cleanWindow;
+
+  const nonOverlapShiftRes = await api("POST", "/hrm/shifts", {
+    token: adminToken,
+    body: {
+      name: `E2E NonOverlap ${RUN_ID}`,
+      start_time: "18:00",
+      end_time: "22:00",
+      crosses_midnight: false,
+      break_minutes: 0,
+      grace_late_minutes: 0,
+      grace_early_minutes: 0,
+    },
+  });
+  eq(nonOverlapShiftRes.status, 201, "create non-overlapping shift");
+  const nonOverlapShiftId: string = nonOverlapShiftRes.data.shift.id;
+
+  const overnightShiftRes = await api("POST", "/hrm/shifts", {
+    token: adminToken,
+    body: {
+      name: `E2E Overnight ${RUN_ID}`,
+      start_time: "22:00",
+      end_time: "01:00",
+      crosses_midnight: true,
+      break_minutes: 30,
+      grace_late_minutes: 0,
+      grace_early_minutes: 0,
+    },
+  });
+  eq(overnightShiftRes.status, 201, "create overnight shift");
+  const overnightShiftId: string = overnightShiftRes.data.shift.id;
+
+  const createExtraEmployee = async (
+    suffix: string,
+    opts: {
+      employment_type?: string;
+      assigned_shift_id?: string | null;
+      working_days?: number[] | null;
+      joined_at?: string;
+    } = {},
+  ) => {
+    const res = await api("POST", "/hrm/employees", {
+      token: adminToken,
+      body: {
+        password: PASSWORD,
+        joined_at: opts.joined_at ?? "2026-01-01",
+        currency: "BDT",
+        employment_type: opts.employment_type ?? "full_time",
+        work_location: "Dhaka HQ",
+        full_name: `E2E Extra ${suffix} ${RUN_ID}`,
+        email: `${EMAIL_PREFIX}.${suffix}@example.com`,
+        employee_code: `E2E-${RUN_ID}-${suffix}`.slice(0, 50),
+        department: "Operations",
+        designation: "Associate",
+        basic_salary: 10000,
+        house_rent_allowance: 0,
+        medical_allowance: 0,
+        transport_allowance: 0,
+        other_allowances: 0,
+        ...(opts.assigned_shift_id !== undefined
+          ? { assigned_shift_id: opts.assigned_shift_id }
+          : {}),
+        ...(opts.working_days !== undefined ? { working_days: opts.working_days } : {}),
+      },
+    });
+    eq(res.status, 201, `create extra employee ${suffix}`);
+    const emp = res.data.employee;
+    registerEmployee(emp.id, emp.user_id);
+    const session = await login(emp.email, PASSWORD);
+    return {
+      employeeId: emp.id as string,
+      userId: emp.user_id as string,
+      email: emp.email as string,
+      employeeCode: emp.employee_code as string,
+      token: session.accessToken as string,
+    };
+  };
+
+  const e6OffWeekday = weekdayOfDate(W[3]);
+  const x5 = await createExtraEmployee("e5", {
+    assigned_shift_id: nonOverlapShiftId,
+    working_days: [weekdayOfDate(W[9])],
+  });
+  const x6 = await createExtraEmployee("e6", {
+    assigned_shift_id: dayShiftId,
+    working_days: allWeekdays.filter((d) => d !== e6OffWeekday),
+  });
+  const x7 = await createExtraEmployee("e7", {
+    assigned_shift_id: dayShiftId,
+    working_days: allWeekdays,
+  });
+  const x8 = await createExtraEmployee("e8", {
+    assigned_shift_id: dayShiftId,
+    working_days: allWeekdays,
+  });
+  const x9 = await createExtraEmployee("e9", {
+    employment_type: "part_time",
+    assigned_shift_id: dayShiftId,
+    working_days: Array.from(
+      new Set([weekdayOfDate(W[0]), weekdayOfDate(W[9])]),
+    ).sort((a, b) => a - b),
+  });
+  const x10 = await createExtraEmployee("e10", {
+    assigned_shift_id: overnightShiftId,
+    working_days: allWeekdays,
+  });
+  const x11 = await createExtraEmployee("e11", {
+    assigned_shift_id: dayShiftId,
+    working_days: allWeekdays,
+  });
+  const x12 = await createExtraEmployee("e12", {
+    assigned_shift_id: dayShiftId,
+    working_days: allWeekdays,
+  });
+  const x13 = await createExtraEmployee("e13", {
+    assigned_shift_id: dayShiftId,
+    working_days: allWeekdays,
+    joined_at: W[13],
+  });
+
+  const e7TerminateDate = addDays(W[8], -1);
+  const e7Patch = await api("PATCH", `/hrm/employees/${x7.employeeId}`, {
+    token: adminToken,
+    body: { termination_date: e7TerminateDate },
+  });
+  eq(e7Patch.status, 200, "E7 remains active but outside employment range after date");
+  eq(e7Patch.data.employee.status, "active", "E7 status remains active");
+  eq(String(e7Patch.data.employee.termination_date).slice(0, 10), e7TerminateDate, "E7 termination date stored");
+
+  const e8Patch = await api("PATCH", `/hrm/employees/${x8.employeeId}`, {
+    token: adminToken,
+    body: { status: "terminated", termination_date: today },
+  });
+  eq(e8Patch.status, 200, "E8 terminated");
+  eq(e8Patch.data.employee.status, "terminated", "E8 status terminated");
+
+  // =========================================================================
+  // Scenario 21 — dynamic same-date exchange, approval & exchange outcomes
+  // =========================================================================
+  await scenario(21, "Same-date exchange resolves patterns, creates only exchanged-date rows, and records worked/attempt outcomes without extra schedules", async () => {
+    const e1 = ctx.emp.e1;
+    const e2 = ctx.emp.e2;
+    const e3 = ctx.emp.e3;
+
+    await setEmployeeWorkConfig(
+      adminToken,
+      e1.employeeId,
+      { assigned_shift_id: dayShiftId, working_days: allWeekdays },
+      "E1 configured with recurring day pattern",
+    );
+    await setEmployeeWorkConfig(
+      adminToken,
+      e2.employeeId,
+      { assigned_shift_id: eveningShiftId, working_days: allWeekdays },
+      "E2 configured with recurring evening pattern",
+    );
+
+    // Dynamic calendar exposes expected shift without materialising rows.
+    const beforeCal = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[0]}&to=${W[0]}`,
+      { token: e1.token },
+    );
+    eq(beforeCal.status, 200, "E1 calendar for exchange date");
+    const calW0Before = (beforeCal.data.days as any[]).find((d) => d.date === W[0]);
+    truthy(calW0Before, "W0 present in calendar");
+    eq(calW0Before.selectable, true, "W0 initially selectable");
+    eq(calW0Before.schedule.source, "weekly_pattern", "W0 schedule resolved from weekly pattern");
+    eq(calW0Before.schedule.schedule_id, null, "W0 dynamic schedule has no row id");
+    const preRowsW0 = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE work_date = $1::date",
+      [W[0]],
+    );
+    eq(preRowsW0.rows[0].count, 0, "calendar creates no schedule rows on W0");
+
+    // W0: create pending request, verify busy handling before approval.
+    const reqW0 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: {
+        work_date: W[0],
+        target_employee_id: e2.employeeId,
+        requester_note: "E2E dynamic W0 exchange",
+      },
+    });
+    eq(reqW0.status, 201, "E1 creates W0 exchange request from dynamic patterns");
+    const reqW0Id = reqW0.data.request.id as string;
+    eq(reqW0.data.request.status, "pending_target", "W0 request pending_target");
+    eq(String(reqW0.data.request.work_date).slice(0, 10), W[0], "W0 work_date snapshot");
+    eq(
+      reqW0.data.request.requester_shift_name,
+      `E2E Day ${RUN_ID}`,
+      "W0 requester shift snapshot",
+    );
+    eq(
+      reqW0.data.request.target_shift_name,
+      `E2E Evening ${RUN_ID}`,
+      "W0 target shift snapshot",
+    );
+    eq(reqW0.data.request.requester_employment_type, "full_time", "W0 requester employment type");
+    eq(
+      tsMs(reqW0.data.request.requester_scheduled_start),
+      tsMs(`${W[0]}T09:00:00+06:00`),
+      "W0 requester start snapshot",
+    );
+    eq(
+      tsMs(reqW0.data.request.requester_scheduled_end),
+      tsMs(`${W[0]}T17:00:00+06:00`),
+      "W0 requester end snapshot",
+    );
+    eq(
+      tsMs(reqW0.data.request.target_scheduled_start),
+      tsMs(`${W[0]}T13:00:00+06:00`),
+      "W0 target start snapshot",
+    );
+    eq(
+      tsMs(reqW0.data.request.target_scheduled_end),
+      tsMs(`${W[0]}T21:00:00+06:00`),
+      "W0 target end snapshot",
+    );
+    eq(num(reqW0.data.request.requester_break_minutes), 0, "W0 requester break snapshot");
+    eq(num(reqW0.data.request.target_break_minutes), 0, "W0 target break snapshot");
+    eq(reqW0.data.request.requester_crosses_midnight, false, "W0 requester crosses snapshot");
+    eq(reqW0.data.request.target_crosses_midnight, false, "W0 target crosses snapshot");
+
+    const rowsAfterPendingW0 = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE work_date = $1::date",
+      [W[0]],
+    );
+    eq(rowsAfterPendingW0.rows[0].count, 0, "pending exchange creates no schedule rows");
+
+    const e1BusyCreateW0 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[0], target_employee_id: x9.employeeId },
+    });
+    expectError(e1BusyCreateW0, 409, "already have a pending or confirmed shift exchange", "requester busy while pending");
+
+    const e2BusyRequesterW0 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e2.token,
+      body: { work_date: W[0], target_employee_id: x9.employeeId },
+    });
+    expectError(e2BusyRequesterW0, 409, "already have a pending or confirmed shift exchange", "target busy as requester while pending");
+
+    const x9BusyTargetW0 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: x9.token,
+      body: { work_date: W[0], target_employee_id: e2.employeeId },
+    });
+    expectError(x9BusyTargetW0, 409, "already has a pending or confirmed shift exchange", "busy colleague blocked as target while pending");
+
+    const x9ColleaguesW0Pending = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[0]}`,
+      { token: x9.token },
+    );
+    eq(x9ColleaguesW0Pending.status, 200, "E9 lists colleagues while others busy");
+    truthy(
+      !(x9ColleaguesW0Pending.data.colleagues as any[]).some(
+        (c) => c.employee_id === e1.employeeId || c.employee_id === e2.employeeId,
+      ),
+      "busy requester/target excluded from colleague list while pending",
+    );
+
+    const calW0Pending = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[0]}&to=${W[0]}`,
+      { token: e1.token },
+    );
+    eq(calW0Pending.data.days[0].selectable, false, "W0 disabled while pending");
+    eq(calW0Pending.data.days[0].reason, "existing_exchange", "W0 pending reason existing_exchange");
+
+    const e1ColleaguesBusyW0 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[0]}`,
+      { token: e1.token },
+    );
+    expectError(e1ColleaguesBusyW0, 409, "already have a pending or confirmed shift exchange", "busy requester colleague list blocked");
+
+    // Target accepts and E3 approver approves via secure single-use tokens.
+    const targetTokenW0 = await notificationToken(e2.token, "hrm_shift_exchange_requested");
+    const acceptW0 = await api("POST", `/hrm/shift-tokens/${targetTokenW0}/respond`, {
+      token: e2.token,
+      body: { action: "accept", note: "W0 target accepts" },
+    });
+    eq(acceptW0.status, 200, "W0 target accepts");
+    eq(acceptW0.data.request.status, "pending_approval", "W0 pending_approval");
+    const approverTokenW0 = await notificationToken(e3.token, "hrm_shift_exchange_pending_approval");
+    const approveW0 = await api("POST", `/hrm/shift-tokens/${approverTokenW0}/respond`, {
+      token: e3.token,
+      body: { action: "approve", note: "W0 approver approves" },
+    });
+    eq(approveW0.status, 200, "W0 approver approves");
+    eq(approveW0.data.request.status, "approved", "W0 approved");
+
+    const rowsW0 = await query<any>(
+      `SELECT * FROM employee_schedules
+       WHERE shift_exchange_request_id = $1
+       ORDER BY employee_id ASC`,
+      [reqW0Id],
+    );
+    eq(rowsW0.rows.length, 2, "exactly two exchange rows created on W0");
+    const e1W0Row = rowsW0.rows.find((r) => r.employee_id === e1.employeeId);
+    const e2W0Row = rowsW0.rows.find((r) => r.employee_id === e2.employeeId);
+    truthy(e1W0Row && e2W0Row, "one exchange row per employee on W0");
+    eq(e1W0Row.shift_id, eveningShiftId, "E1 receives E2 evening shift");
+    eq(e2W0Row.shift_id, dayShiftId, "E2 receives E1 day shift");
+    eq(e1W0Row.status, "assigned", "E1 W0 exchange row active assigned");
+    eq(e2W0Row.status, "assigned", "E2 W0 exchange row active assigned");
+    eq(tsMs(e1W0Row.scheduled_start), tsMs(`${W[0]}T13:00:00+06:00`), "E1 W0 exchange start");
+    eq(tsMs(e1W0Row.scheduled_end), tsMs(`${W[0]}T21:00:00+06:00`), "E1 W0 exchange end");
+    eq(tsMs(e2W0Row.scheduled_start), tsMs(`${W[0]}T09:00:00+06:00`), "E2 W0 exchange start");
+    eq(tsMs(e2W0Row.scheduled_end), tsMs(`${W[0]}T17:00:00+06:00`), "E2 W0 exchange end");
+    eq(num(e1W0Row.break_minutes), 0, "E1 W0 exchange break snapshot");
+    eq(e1W0Row.crosses_midnight, false, "E1 W0 exchange crosses snapshot");
+    const totalRowsW0 = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE work_date = $1::date",
+      [W[0]],
+    );
+    eq(totalRowsW0.rows[0].count, 2, "exchange creates only the two needed rows on W0");
+    const rowsW1Before = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE work_date = $1::date",
+      [W[1]],
+    );
+    eq(rowsW1Before.rows[0].count, 0, "approval does not generate rows for other dates");
+
+    // Recorded-only views show confirmed future exchange rows, never future pattern days.
+    const e1RecordedW0 = await api("GET", `/hrm/me/schedules?from=${W[0]}&to=${W[0]}`, {
+      token: e1.token,
+    });
+    eq(e1RecordedW0.status, 200, "E1 self recorded list W0");
+    eq(e1RecordedW0.data.schedules.length, 1, "E1 recorded list shows only exchange row");
+    eq(e1RecordedW0.data.schedules[0].id, e1W0Row.id, "E1 recorded row id");
+    eq(e1RecordedW0.data.schedules[0].source, "exchange", "E1 recorded row source exchange");
+    eq(e1RecordedW0.data.schedules[0].is_derived, false, "E1 recorded row persisted");
+    eq(e1RecordedW0.data.schedules[0].shift_exchange_request_id, reqW0Id, "E1 recorded row exchange link");
+    const e1AdminW0 = await api(
+      "GET",
+      `/hrm/schedules?employee_id=${e1.employeeId}&from=${W[0]}&to=${W[0]}&limit=10`,
+      { token: adminToken },
+    );
+    eq(e1AdminW0.status, 200, "admin recorded list W0");
+    eq(e1AdminW0.data.schedules.length, 1, "admin recorded list shows only exchange row");
+    eq(e1AdminW0.data.schedules[0].id, e1W0Row.id, "admin recorded row id");
+    const e1FuturePattern = await api("GET", `/hrm/me/schedules?from=${W[3]}&to=${W[3]}`, {
+      token: e1.token,
+    });
+    eq(e1FuturePattern.status, 200, "E1 self recorded list future pattern date");
+    eq(e1FuturePattern.data.schedules.length, 0, "future pattern day is not materialized in recorded list");
+
+    // Confirmed exchange stays busy and calendar disabled.
+    const e9ColleaguesW0Confirmed = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[0]}`,
+      { token: x9.token },
+    );
+    eq(e9ColleaguesW0Confirmed.status, 200, "E9 colleagues after confirmation");
+    truthy(
+      !(e9ColleaguesW0Confirmed.data.colleagues as any[]).some(
+        (c) => c.employee_id === e1.employeeId || c.employee_id === e2.employeeId,
+      ),
+      "confirmed exchange employees excluded from colleague list",
+    );
+    const e9BusyConfirmed = await api("POST", "/hrm/me/shift-exchanges", {
+      token: x9.token,
+      body: { work_date: W[0], target_employee_id: e2.employeeId },
+    });
+    expectError(e9BusyConfirmed, 409, "already has a pending or confirmed shift exchange", "confirmed busy target blocked");
+    const calW0Confirmed = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[0]}&to=${W[0]}`,
+      { token: e1.token },
+    );
+    eq(calW0Confirmed.data.days[0].reason, "existing_exchange", "confirmed exchange calendar reason");
+
+    // Exchange clock-in/out on W0: E1 works E2's evening shift 13:00-21:00.
+    const e1InW0 = await HrmWorkforceService.selfClockIn(
+      await employeeRecord(e1.employeeId),
+      "W0 exchange clock in",
+      empActor(e1),
+      dhakaTime(W[0], "12:58"),
+    );
+    eq(e1InW0.schedule_id, e1W0Row.id, "E1 exchange clock-in links existing exchange schedule");
+    eq(String(e1InW0.work_date).slice(0, 10), W[0], "E1 exchange attendance on W0");
+    const e1RowsAfterIn = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[0]);
+    eq(e1RowsAfterIn.length, 1, "exchange clock-in creates no additional schedule row");
+    eq(e1RowsAfterIn[0].status, "assigned", "exchange row waits for completion");
+    const e1OutW0 = await HrmWorkforceService.selfClockOut(
+      await employeeRecord(e1.employeeId),
+      "W0 exchange clock out",
+      empActor(e1),
+      dhakaTime(W[0], "21:05"),
+    );
+    eq(e1OutW0.id, e1InW0.id, "E1 exchange clock-out updates same attendance");
+    eq(e1OutW0.schedule_id, e1W0Row.id, "E1 exchange attendance stays linked to exchange row");
+    eq(tsMs(e1OutW0.clock_in_at), tsMs(e1InW0.clock_in_at), "E1 exchange clock-in preserved");
+    const e1RowsAfterOut = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[0]);
+    eq(e1RowsAfterOut.length, 1, "exchange clock-out creates no extra schedule row");
+    eq(e1RowsAfterOut[0].status, "worked", "exchange completion at/after end records worked");
+    const totalRowsW0After = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE work_date = $1::date",
+      [W[0]],
+    );
+    eq(totalRowsW0After.rows[0].count, 2, "clock-in/out leaves only exchange rows on W0");
+    const e2W0After = await query<{ status: string }>(
+      "SELECT status FROM employee_schedules WHERE id = $1",
+      [e2W0Row.id],
+    );
+    eq(e2W0After.rows[0].status, "assigned", "other employee's W0 exchange row untouched");
+
+    // W1: another exchange, early clock-out on exchanged shift => attempt.
+    const reqW1 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[1], target_employee_id: e2.employeeId, requester_note: "E2E dynamic W1 exchange" },
+    });
+    eq(reqW1.status, 201, "E1 creates W1 exchange request");
+    const reqW1Id = reqW1.data.request.id as string;
+    const targetTokenW1 = await notificationToken(e2.token, "hrm_shift_exchange_requested");
+    const acceptW1 = await api("POST", `/hrm/shift-tokens/${targetTokenW1}/respond`, {
+      token: e2.token,
+      body: { action: "accept", note: "W1 target accepts" },
+    });
+    eq(acceptW1.status, 200, "W1 target accepts");
+    const approverTokenW1 = await notificationToken(e3.token, "hrm_shift_exchange_pending_approval");
+    const approveW1 = await api("POST", `/hrm/shift-tokens/${approverTokenW1}/respond`, {
+      token: e3.token,
+      body: { action: "approve", note: "W1 approver approves" },
+    });
+    eq(approveW1.status, 200, "W1 approver approves");
+    eq(approveW1.data.request.status, "approved", "W1 approved");
+    const rowsW1 = await query<any>(
+      `SELECT * FROM employee_schedules
+       WHERE shift_exchange_request_id = $1
+       ORDER BY employee_id ASC`,
+      [reqW1Id],
+    );
+    eq(rowsW1.rows.length, 2, "exactly two exchange rows created on W1");
+    const e1W1Row = rowsW1.rows.find((r) => r.employee_id === e1.employeeId);
+    const e2W1Row = rowsW1.rows.find((r) => r.employee_id === e2.employeeId);
+    truthy(e1W1Row && e2W1Row, "W1 exchange rows for both employees");
+    eq(e2W1Row.shift_id, dayShiftId, "E2 W1 receives E1 day shift");
+
+    const e2InW1 = await HrmWorkforceService.selfClockIn(
+      await employeeRecord(e2.employeeId),
+      "W1 exchange clock in",
+      empActor(e2),
+      dhakaTime(W[1], "08:55"),
+    );
+    eq(e2InW1.schedule_id, e2W1Row.id, "E2 exchange clock-in links W1 exchange row");
+    eq(e2InW1.work_date ? String(e2InW1.work_date).slice(0, 10) : "", W[1], "E2 W1 attendance date");
+    const e2RowsW1In = await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[1]);
+    eq(e2RowsW1In.length, 1, "E2 exchange clock-in creates no extra row");
+    const e2OutW1 = await HrmWorkforceService.selfClockOut(
+      await employeeRecord(e2.employeeId),
+      "W1 early exchange clock out",
+      empActor(e2),
+      dhakaTime(W[1], "15:00"),
+    );
+    eq(e2OutW1.schedule_id, e2W1Row.id, "E2 early clock-out keeps exchange link");
+    const e2RowsW1Out = await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[1]);
+    eq(e2RowsW1Out.length, 1, "E2 early clock-out creates no extra row");
+    eq(e2RowsW1Out[0].status, "attempt", "exchange completion before end records attempt");
+
+    // W2: pending_approval cancellation by requester, token revocation, no rows.
+    const reqW2 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[2], target_employee_id: e2.employeeId, requester_note: "E2E W2 cancel" },
+    });
+    eq(reqW2.status, 201, "E1 creates W2 exchange request");
+    const reqW2Id = reqW2.data.request.id as string;
+    const targetTokenW2 = await notificationToken(e2.token, "hrm_shift_exchange_requested");
+    const acceptW2 = await api("POST", `/hrm/shift-tokens/${targetTokenW2}/respond`, {
+      token: e2.token,
+      body: { action: "accept", note: "W2 target accepts" },
+    });
+    eq(acceptW2.status, 200, "W2 target accepts");
+    eq(acceptW2.data.request.status, "pending_approval", "W2 pending_approval");
+    const approverTokenW2 = await notificationToken(e3.token, "hrm_shift_exchange_pending_approval");
+    const otherCancelW2 = await api("PATCH", `/hrm/me/shift-exchanges/${reqW2Id}/cancel`, {
+      token: e2.token,
+      body: { reason: "Not mine" },
+    });
+    expectError(otherCancelW2, 403, "only cancel your own", "non-requester cannot cancel pending exchange");
+    const cancelW2 = await api("PATCH", `/hrm/me/shift-exchanges/${reqW2Id}/cancel`, {
+      token: e1.token,
+      body: { reason: "W2 requester cancel" },
+    });
+    eq(cancelW2.status, 200, "requester cancels pending_approval exchange");
+    eq(cancelW2.data.request.status, "cancelled", "W2 cancelled");
+    const revokeW2 = await api("GET", `/hrm/shift-tokens/${approverTokenW2}`, { token: e3.token });
+    eq(revokeW2.status, 410, "cancelled exchange revokes approver token");
+    const cancelAgainW2 = await api("PATCH", `/hrm/me/shift-exchanges/${reqW2Id}/cancel`, {
+      token: e1.token,
+      body: { reason: "again" },
+    });
+    eq(cancelAgainW2.status, 409, "cancelled exchange cannot cancel again");
+    const rowsW2 = await query<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM employee_schedules WHERE work_date = $1::date",
+      [W[2]],
+    );
+    eq(rowsW2.rows[0].count, 0, "cancelled pending exchange creates no schedule rows");
+    const calW2After = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[2]}&to=${W[2]}`,
+      { token: e1.token },
+    );
+    eq(calW2After.data.days[0].selectable, true, "cancelled exchange frees the date");
+  });
+
+  // =========================================================================
+  // Scenario 22 — calendar, colleague availability, details and validation
+  // =========================================================================
+  await scenario(22, "Exchange calendar, colleague availability, selected-shift details and validation never materialize schedules", async () => {
+    const e1 = ctx.emp.e1;
+    const e2 = ctx.emp.e2;
+    const e3 = ctx.emp.e3;
+
+    // Calendar disabled reasons and month/range handling.
+    const todayRange = `${addDays(today, -2)}`; // keep dates as strings
+    void todayRange;
+    const calPastToday = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${addDays(today, -2)}&to=${addDays(today, 5)}`,
+      { token: e1.token },
+    );
+    eq(calPastToday.status, 200, "calendar past..future range");
+    const calPast = (calPastToday.data.days as any[]).find((d) => d.date === addDays(today, -2));
+    const calToday = (calPastToday.data.days as any[]).find((d) => d.date === today);
+    const calTomorrow = (calPastToday.data.days as any[]).find((d) => d.date === addDays(today, 1));
+    truthy(calPast && calToday && calTomorrow, "calendar includes past/today/tomorrow");
+    eq(calPast.selectable, false, "past day not selectable");
+    eq(calPast.reason, "past", "past day reason past");
+    eq(calToday.selectable, false, "today not selectable");
+    eq(calToday.reason, "today", "today reason today");
+    eq(calTomorrow.selectable, true, "tomorrow selectable for configured E1");
+    eq(calTomorrow.schedule.source, "weekly_pattern", "tomorrow resolved dynamically");
+    eq(calTomorrow.schedule.schedule_id, null, "tomorrow dynamic schedule has no materialized row");
+
+    const monthCal = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?month=${today.slice(0, 7)}`,
+      { token: e1.token },
+    );
+    eq(monthCal.status, 200, "calendar month query");
+    truthy(
+      String(monthCal.data.from).startsWith(`${today.slice(0, 7)}-01`),
+      "month query starts at first of month",
+    );
+    const monthToday = (monthCal.data.days as any[]).find((d) => d.date === today);
+    truthy(monthToday, "month query includes today");
+    eq(monthToday.reason, "today", "month query today reason");
+
+    const tooLongCal = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${today}&to=${addDays(today, 62)}`,
+      { token: e1.token },
+    );
+    expectError(tooLongCal, 400, "Calendar range cannot exceed 62 days.", "calendar max 62 days");
+    const reversedCal = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${addDays(today, 5)}&to=${today}`,
+      { token: e1.token },
+    );
+    expectError(reversedCal, 400, "to date must be on or after from date.", "calendar reversed range");
+
+    // Setup holiday, leave, exceptions on dedicated clean dates.
+    const holCreate = await api("POST", "/hrm/holidays", {
+      token: adminToken,
+      body: { holiday_date: W[4], name: `E2E Exchange Holiday ${RUN_ID}`, is_paid: true },
+    });
+    eq(holCreate.status, 201, "create holiday on W4");
+
+    const leaveE6W5 = await applyAndApproveLeave(
+      adminToken,
+      x6.token,
+      unpaidType.id,
+      W[5],
+      "E2E E6 availability leave",
+    );
+    truthy(leaveE6W5, "E6 leave approved W5");
+    const e6AttW5 = await fetchAttendanceForEmployeeDate(x6.employeeId, W[5]);
+    truthy(e6AttW5 && e6AttW5.status === "absent", "approved leave syncs absent attendance");
+
+    const leaveE1W6 = await applyAndApproveLeave(
+      adminToken,
+      e1.token,
+      unpaidType.id,
+      W[6],
+      "E2E E1 requester leave",
+    );
+    truthy(leaveE1W6, "E1 leave approved W6");
+
+    // Per-date calendar reasons on the clean window.
+    const calWindow = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[0]}&to=${W[9]}`,
+      { token: e1.token },
+    );
+    eq(calWindow.status, 200, "E1 calendar W0..W9");
+    const dayMap = new Map<string, any>((calWindow.data.days as any[]).map((d) => [d.date, d]));
+    eq(dayMap.get(W[0])?.reason, "existing_exchange", "W0 confirmed exchange reason");
+    eq(dayMap.get(W[1])?.reason, "existing_exchange", "W1 confirmed exchange reason");
+    eq(dayMap.get(W[2])?.selectable, true, "W2 selectable after cancelled request");
+    eq(dayMap.get(W[3])?.selectable, true, "W3 working day selectable");
+    eq(dayMap.get(W[3])?.schedule.source, "weekly_pattern", "W3 dynamic schedule source");
+    eq(dayMap.get(W[3])?.schedule.schedule_id, null, "W3 dynamic schedule id null");
+    eq(dayMap.get(W[4])?.selectable, false, "W4 holiday disabled");
+    eq(dayMap.get(W[4])?.reason, "holiday", "W4 reason holiday");
+    eq(dayMap.get(W[5])?.selectable, true, "W5 selectable for E1");
+    eq(dayMap.get(W[6])?.selectable, false, "W6 leave disabled");
+    eq(dayMap.get(W[6])?.reason, "leave", "W6 reason leave");
+    eq(dayMap.get(W[9])?.selectable, true, "W9 selectable");
+    eq(dayMap.get(W[9])?.schedule.source, "weekly_pattern", "W9 dynamic source");
+    eq(dayMap.get(W[9])?.schedule.schedule_id, null, "W9 schedule not materialized");
+
+    const calE6W3 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[3]}&to=${W[5]}`,
+      { token: x6.token },
+    );
+    eq(calE6W3.status, 200, "E6 calendar W3..W5");
+    const e6Days = new Map<string, any>((calE6W3.data.days as any[]).map((d) => [d.date, d]));
+    eq(e6Days.get(W[3])?.selectable, false, "E6 weekly off disabled");
+    eq(e6Days.get(W[3])?.reason, "weekly_off", "E6 weekly off reason");
+    eq(e6Days.get(W[5])?.selectable, false, "E6 leave disabled");
+    eq(e6Days.get(W[5])?.reason, "leave", "E6 leave reason");
+
+    const calE3W7 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[7]}&to=${W[7]}`,
+      { token: e3.token },
+    );
+    eq(calE3W7.status, 200, "E3 unconfigured calendar");
+    eq(calE3W7.data.days[0].selectable, false, "E3 no schedule disabled");
+    eq(calE3W7.data.days[0].reason, "no_schedule", "E3 no_schedule reason");
+
+    const calE7W8 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[8]}&to=${W[8]}`,
+      { token: x7.token },
+    );
+    eq(calE7W8.status, 200, "E7 out-of-employment calendar");
+    eq(calE7W8.data.days[0].selectable, false, "E7 not eligible disabled");
+    eq(calE7W8.data.days[0].reason, "no_schedule", "E7 not eligible reason no_schedule");
+
+    // Colleagues list: only genuinely available overlapping colleagues.
+    const colleaguesW9 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    eq(colleaguesW9.status, 200, "E1 colleagues W9");
+    const reqSchedW9 = colleaguesW9.data.requester_schedule;
+    eq(reqSchedW9.employment_type_label, "Full-time", "requester type label Full-time");
+    eq(reqSchedW9.shift_id, dayShiftId, "requester shift day");
+    eq(tsMs(reqSchedW9.scheduled_start), tsMs(`${W[9]}T09:00:00+06:00`), "requester W9 start");
+    eq(tsMs(reqSchedW9.scheduled_end), tsMs(`${W[9]}T17:00:00+06:00`), "requester W9 end");
+    const listW9: any[] = colleaguesW9.data.colleagues;
+    const listIdsW9 = new Set(listW9.map((c) => c.employee_id));
+    truthy(listIdsW9.has(e2.employeeId), "E2 overlapping evening colleague listed");
+    truthy(listIdsW9.has(x6.employeeId), "E6 working colleague listed");
+    truthy(listIdsW9.has(x9.employeeId), "E9 part-time overlapping colleague listed");
+    truthy(!listIdsW9.has(e3.employeeId), "unconfigured E3 excluded");
+    truthy(!listIdsW9.has(x5.employeeId), "non-overlapping E5 excluded");
+    truthy(!listIdsW9.has(x7.employeeId), "out-of-employment E7 excluded");
+    truthy(!listIdsW9.has(x8.employeeId), "terminated E8 excluded");
+    truthy(!listIdsW9.has(e1.employeeId), "requester excluded");
+    truthy(
+      listW9.every((c) => schedulesOverlap(reqSchedW9, c.schedule)),
+      "every listed colleague schedule overlaps requester",
+    );
+    truthy(
+      listW9.every((c) => c.schedule.status === "assigned" && c.schedule.schedule_id === null),
+      "listed colleague schedules are dynamic expected shifts",
+    );
+    const e9Listed = listW9.find((c) => c.employee_id === x9.employeeId);
+    eq(e9Listed.schedule.employment_type_label, "Part-time", "E9 part-time label in colleague list");
+
+    // Selected colleague detail returns date-specific snapshots.
+    const detailE2W9 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${e2.employeeId}?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    eq(detailE2W9.status, 200, "E1 selects E2 on W9");
+    eq(detailE2W9.data.employee.id, e2.employeeId, "selected colleague id");
+    eq(detailE2W9.data.employee.full_name, `E2E Employee Two ${RUN_ID}`, "selected colleague name");
+    const e2DetailSched = detailE2W9.data.schedule;
+    eq(e2DetailSched.shift_id, eveningShiftId, "selected colleague shift id");
+    eq(e2DetailSched.shift_name, `E2E Evening ${RUN_ID}`, "selected colleague shift name");
+    eq(e2DetailSched.employment_type_label, "Full-time", "selected colleague type label");
+    eq(tsMs(e2DetailSched.scheduled_start), tsMs(`${W[9]}T13:00:00+06:00`), "selected colleague start");
+    eq(tsMs(e2DetailSched.scheduled_end), tsMs(`${W[9]}T21:00:00+06:00`), "selected colleague end");
+    eq(num(e2DetailSched.break_minutes), 0, "selected colleague break snapshot");
+    eq(e2DetailSched.crosses_midnight, false, "selected colleague crosses snapshot");
+    eq(e2DetailSched.source, "weekly_pattern", "selected colleague source weekly pattern");
+    eq(e2DetailSched.schedule_id, null, "selected colleague schedule not materialized");
+    eq(e2DetailSched.status, "assigned", "selected colleague expected status");
+
+    const detailE9W9 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${x9.employeeId}?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    eq(detailE9W9.status, 200, "E1 selects part-time E9 on W9");
+    eq(detailE9W9.data.schedule.employment_type_label, "Part-time", "selected colleague Part-time label");
+    eq(detailE9W9.data.schedule.shift_id, dayShiftId, "selected colleague E9 day shift");
+
+    // Colleague detail error cases.
+    const detailNonOverlap = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${x5.employeeId}?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    expectError(
+      detailNonOverlap,
+      409,
+      "This colleague's shift does not overlap with your shift on this date.",
+      "detail non-overlapping colleague rejected",
+    );
+    const detailNoSchedule = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${e3.employeeId}?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    expectError(
+      detailNoSchedule,
+      409,
+      "This colleague does not have a scheduled working shift on this date.",
+      "detail colleague without schedule rejected",
+    );
+    const detailLeave = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${x6.employeeId}?work_date=${W[5]}`,
+      { token: e1.token },
+    );
+    expectError(detailLeave, 409, "This colleague is on approved leave on this date.", "detail colleague on leave rejected");
+    const detailOff = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${x6.employeeId}?work_date=${W[3]}`,
+      { token: e1.token },
+    );
+    expectError(detailOff, 409, "This colleague is off on this date.", "detail colleague weekly off rejected");
+    const detailNotEmployed = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${x7.employeeId}?work_date=${W[8]}`,
+      { token: e1.token },
+    );
+    expectError(detailNotEmployed, 409, "This colleague is not employed on this date.", "detail colleague outside employment rejected");
+    const detailTerminated = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${x8.employeeId}?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    expectError(detailTerminated, 404, "Employee not found.", "detail terminated colleague not found");
+    const detailSelf = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/${e1.employeeId}?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    expectError(detailSelf, 400, "Select another employee", "detail self rejected");
+    const detailMissing = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues/00000000-0000-0000-0000-000000000001?work_date=${W[9]}`,
+      { token: e1.token },
+    );
+    expectError(detailMissing, 404, "Employee not found.", "detail missing colleague not found");
+
+    // Colleague list error cases.
+    const colleaguesToday = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${today}`,
+      { token: e1.token },
+    );
+    expectError(colleaguesToday, 400, "at least one calendar day in advance", "colleagues today rejected");
+    const colleaguesPast = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${addDays(today, -1)}`,
+      { token: e1.token },
+    );
+    expectError(colleaguesPast, 400, "at least one calendar day in advance", "colleagues past rejected");
+    const colleaguesNoSchedule = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[9]}`,
+      { token: e3.token },
+    );
+    expectError(colleaguesNoSchedule, 400, "You do not have a scheduled working shift on the selected date.", "colleagues unconfigured requester rejected");
+    const colleaguesOff = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[3]}`,
+      { token: x6.token },
+    );
+    expectError(colleaguesOff, 400, "You do not have a scheduled working shift on the selected date.", "colleagues weekly-off requester rejected");
+    const colleaguesLeave = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[6]}`,
+      { token: e1.token },
+    );
+    expectError(colleaguesLeave, 400, "The selected date falls within your approved leave.", "colleagues requester on leave rejected");
+    const colleaguesHoliday = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[4]}`,
+      { token: e1.token },
+    );
+    expectError(colleaguesHoliday, 400, "The selected date is a company holiday.", "colleagues requester on holiday rejected");
+    const colleaguesBusy = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[0]}`,
+      { token: e1.token },
+    );
+    expectError(colleaguesBusy, 409, "already have a pending or confirmed shift exchange", "colleagues busy requester rejected");
+
+    // Create validation errors.
+    const createToday = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: today, target_employee_id: e2.employeeId },
+    });
+    expectError(createToday, 400, "Shift exchanges must be requested at least one calendar day in advance.", "create today rejected");
+    const createPast = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: addDays(today, -1), target_employee_id: e2.employeeId },
+    });
+    expectError(createPast, 400, "Shift exchanges must be requested at least one calendar day in advance.", "create past rejected");
+    const createSelf = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[9], target_employee_id: e1.employeeId },
+    });
+    expectError(createSelf, 400, "You cannot request a shift exchange with yourself.", "create self rejected");
+    const createHoliday = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[4], target_employee_id: e2.employeeId },
+    });
+    expectError(createHoliday, 400, "The selected date is a company holiday.", "create requester holiday rejected");
+    const createRequesterLeave = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[6], target_employee_id: e2.employeeId },
+    });
+    expectError(createRequesterLeave, 400, "The selected date falls within your approved leave.", "create requester leave rejected");
+    const createRequesterNoSchedule = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e3.token,
+      body: { work_date: W[9], target_employee_id: e2.employeeId },
+    });
+    expectError(createRequesterNoSchedule, 400, "You do not have a scheduled working shift on the selected date.", "create unconfigured requester rejected");
+    const createRequesterOff = await api("POST", "/hrm/me/shift-exchanges", {
+      token: x6.token,
+      body: { work_date: W[3], target_employee_id: e1.employeeId },
+    });
+    expectError(createRequesterOff, 400, "You do not have a scheduled working shift on the selected date.", "create weekly-off requester rejected");
+    const createMissingTarget = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[9], target_employee_id: "00000000-0000-0000-0000-000000000001" },
+    });
+    expectError(createMissingTarget, 404, "Target employee not found.", "create missing target rejected");
+    const createTerminatedTarget = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[9], target_employee_id: x8.employeeId },
+    });
+    expectError(createTerminatedTarget, 400, "Cannot exchange shifts with a terminated employee.", "create terminated target rejected");
+    const createNotEmployed = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[8], target_employee_id: x7.employeeId },
+    });
+    expectError(createNotEmployed, 409, "The selected colleague is not employed on this date.", "create target outside employment rejected");
+    const createTargetOff = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[3], target_employee_id: x6.employeeId },
+    });
+    expectError(createTargetOff, 409, "The selected colleague is off on this date.", "create weekly-off target rejected");
+    const createTargetLeave = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[5], target_employee_id: x6.employeeId },
+    });
+    expectError(createTargetLeave, 409, "The selected colleague is on approved leave on this date.", "create leave target rejected");
+    const createTargetNoSchedule = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[9], target_employee_id: e3.employeeId },
+    });
+    expectError(createTargetNoSchedule, 409, "The selected colleague does not have a scheduled working shift on this date.", "create target without schedule rejected");
+    const createNonOverlap = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: { work_date: W[9], target_employee_id: x5.employeeId },
+    });
+    expectError(
+      createNonOverlap,
+      409,
+      "Your shift and the selected colleague's shift must overlap in time on this date.",
+      "create non-overlapping target rejected",
+    );
+
+    // No calendar/availability/validation call materialized a schedule row.
+    const rowsW3toW9 = await countSchedulesOnDates(ctx.employeeIds as string[], W.slice(3, 10));
+    eq(rowsW3toW9, 0, "availability/validation calls never materialize schedules on W3..W9");
+    const e1SelfW3toW9 = await api(
+      "GET",
+      `/hrm/me/schedules?from=${W[3]}&to=${W[9]}&limit=100`,
+      { token: e1.token },
+    );
+    eq(e1SelfW3toW9.status, 200, "E1 recorded list W3..W9");
+    eq(e1SelfW3toW9.data.schedules.length, 0, "recorded list shows no future pattern rows");
+    const adminW3toW9 = await api(
+      "GET",
+      `/hrm/schedules?employee_id=${e1.employeeId}&from=${W[3]}&to=${W[9]}&limit=100`,
+      { token: adminToken },
+    );
+    eq(adminW3toW9.status, 200, "admin recorded list W3..W9");
+    eq(adminW3toW9.data.schedules.length, 0, "admin recorded list shows no future pattern rows");
+  });
+
+  // =========================================================================
+  // Scenario 23 — admin mutation guards, pending-target cancel & legacy rows
+  // =========================================================================
+  await scenario(23, "Admin schedule generation stays disabled, pending-target cancellation frees the date, and legacy rows remain editable until finalized", async () => {
+    const e1 = ctx.emp.e1;
+    const e2 = ctx.emp.e2;
+    const e3 = ctx.emp.e3;
+
+    // Manual creation / bulk generation endpoints stay forbidden.
+    const manualCreate = await api("POST", "/hrm/schedules", {
+      token: adminToken,
+      body: { employee_id: x12.employeeId, shift_id: dayShiftId, work_date: W[19] },
+    });
+    expectError(manualCreate, 403, "Manual schedule creation is disabled", "manual schedule create forbidden");
+    const bulkCreate = await api("POST", "/hrm/schedules/bulk", {
+      token: adminToken,
+      body: {
+        employee_ids: [x12.employeeId],
+        shift_id: dayShiftId,
+        work_dates: [W[19], W[20]],
+      },
+    });
+    expectError(bulkCreate, 403, "Bulk schedule creation is disabled", "bulk schedule create forbidden");
+    eq(
+      await countSchedulesOnDates([x12.employeeId], [W[19], W[20]]),
+      0,
+      "rejected admin schedule generation creates no rows",
+    );
+
+    // Pending_target exchange cancellation by requester.
+    const calW18Before = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[18]}&to=${W[18]}`,
+      { token: e1.token },
+    );
+    eq(calW18Before.status, 200, "E1 calendar W18 before request");
+    eq(calW18Before.data.days[0].selectable, true, "W18 selectable before request");
+    eq(calW18Before.data.days[0].reason, null, "W18 selectable reason null");
+    eq(calW18Before.data.days[0].schedule.source, "weekly_pattern", "W18 resolved dynamically");
+
+    const reqW18 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: e1.token,
+      body: {
+        work_date: W[18],
+        target_employee_id: e2.employeeId,
+        requester_note: "W18 pending target cancel",
+      },
+    });
+    eq(reqW18.status, 201, "E1 creates W18 pending_target request");
+    const reqW18Id = reqW18.data.request.id as string;
+    eq(reqW18.data.request.status, "pending_target", "W18 request pending_target");
+    const targetTokenW18 = await notificationToken(e2.token, "hrm_shift_exchange_requested");
+
+    const calW18Pending = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[18]}&to=${W[18]}`,
+      { token: e1.token },
+    );
+    eq(calW18Pending.data.days[0].selectable, false, "W18 disabled while pending_target");
+    eq(calW18Pending.data.days[0].reason, "existing_exchange", "W18 pending reason existing_exchange");
+
+    const colsBusyW18 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[18]}`,
+      { token: e2.token },
+    );
+    expectError(
+      colsBusyW18,
+      409,
+      "already have a pending or confirmed shift exchange",
+      "target busy as requester while pending_target",
+    );
+
+    const cancelW18 = await api("PATCH", `/hrm/me/shift-exchanges/${reqW18Id}/cancel`, {
+      token: e1.token,
+      body: { reason: "Cancel while waiting for target" },
+    });
+    eq(cancelW18.status, 200, "requester cancels pending_target exchange");
+    eq(cancelW18.data.request.status, "cancelled", "W18 request cancelled");
+
+    const revokedPreviewW18 = await api("GET", `/hrm/shift-tokens/${targetTokenW18}`, {
+      token: e2.token,
+    });
+    expectError(revokedPreviewW18, 410, "revoked", "pending_target cancel revokes target token");
+    const revokedRespondW18 = await api("POST", `/hrm/shift-tokens/${targetTokenW18}/respond`, {
+      token: e2.token,
+      body: { action: "accept" },
+    });
+    expectError(revokedRespondW18, 410, "revoked", "revoked target token cannot accept");
+    eq(
+      await countSchedulesOnDates([e1.employeeId, e2.employeeId], [W[18]]),
+      0,
+      "pending_target cancellation creates no schedule rows",
+    );
+
+    const calW18After = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/calendar?from=${W[18]}&to=${W[18]}`,
+      { token: e1.token },
+    );
+    eq(calW18After.data.days[0].selectable, true, "W18 selectable after cancellation");
+    eq(calW18After.data.days[0].reason, null, "W18 reason null after cancellation");
+    const colsAfterW18 = await api(
+      "GET",
+      `/hrm/me/shift-exchanges/colleagues?work_date=${W[18]}`,
+      { token: e2.token },
+    );
+    eq(colsAfterW18.status, 200, "E2 lists colleagues after cancellation");
+    truthy(
+      (colsAfterW18.data.colleagues as any[]).some((c) => c.employee_id === e1.employeeId),
+      "E1 is available for E2 again after pending_target cancellation",
+    );
+
+    // Legacy explicit row: partial unique index + update/cancel lifecycle.
+    const legacyW19Id = await seedLegacyScheduleWithStatus(
+      e3.employeeId,
+      dayShiftId,
+      W[19],
+      "09:00",
+      "17:00",
+      "assigned",
+    );
+    let dupCode = "";
+    let dupConstraint = "";
+    try {
+      await seedLegacyScheduleWithStatus(
+        e3.employeeId,
+        dayShiftId,
+        W[19],
+        "10:00",
+        "18:00",
+        "assigned",
+      );
+    } catch (err: any) {
+      dupCode = String(err?.code ?? "");
+      dupConstraint = String(err?.constraint ?? "");
+    }
+    eq(dupCode, "23505", "duplicate active schedule on employee/date rejected by unique index");
+    truthy(
+      dupConstraint.includes("uq_employee_schedules_record_date"),
+      `duplicate constraint expected uq_employee_schedules_record_date, got ${dupConstraint}`,
+    );
+
+    const updateLegacy = await api("PATCH", `/hrm/schedules/${legacyW19Id}`, {
+      token: adminToken,
+      body: { shift_id: eveningShiftId },
+    });
+    eq(updateLegacy.status, 200, "legacy assigned row can be edited");
+    eq(updateLegacy.data.schedule.shift_id, eveningShiftId, "legacy row updated shift");
+    eq(
+      tsMs(updateLegacy.data.schedule.scheduled_start),
+      tsMs(`${W[19]}T13:00:00+06:00`),
+      "legacy row updated start",
+    );
+    eq(
+      tsMs(updateLegacy.data.schedule.scheduled_end),
+      tsMs(`${W[19]}T21:00:00+06:00`),
+      "legacy row updated end",
+    );
+    eq(updateLegacy.data.schedule.status, "assigned", "legacy row remains assigned after edit");
+
+    const cancelLegacy = await api("DELETE", `/hrm/schedules/${legacyW19Id}`, {
+      token: adminToken,
+    });
+    eq(cancelLegacy.status, 200, "legacy assigned row can be cancelled");
+    eq(cancelLegacy.data.schedule.status, "cancelled", "legacy row cancelled");
+
+    const editCancelled = await api("PATCH", `/hrm/schedules/${legacyW19Id}`, {
+      token: adminToken,
+      body: { shift_id: dayShiftId },
+    });
+    expectError(
+      editCancelled,
+      400,
+      "Only active legacy assigned shifts can be edited.",
+      "cancelled legacy row cannot be edited",
+    );
+    const cancelCancelled = await api("DELETE", `/hrm/schedules/${legacyW19Id}`, {
+      token: adminToken,
+    });
+    expectError(
+      cancelCancelled,
+      409,
+      "Only an active legacy assigned shift can be cancelled.",
+      "cancelled legacy row cannot be cancelled twice",
+    );
+
+    const exchangeRowRes = await query<{ id: string }>(
+      `SELECT id FROM employee_schedules
+       WHERE employee_id = $1 AND shift_exchange_request_id IS NOT NULL
+       ORDER BY work_date ASC LIMIT 1`,
+      [e1.employeeId],
+    );
+    truthy(exchangeRowRes.rows[0], "existing exchange row from scenario 21");
+    const exchangeRowId = exchangeRowRes.rows[0].id;
+    const editExchange = await api("PATCH", `/hrm/schedules/${exchangeRowId}`, {
+      token: adminToken,
+      body: { shift_id: dayShiftId },
+    });
+    expectError(
+      editExchange,
+      409,
+      "Confirmed exchange schedules are managed by the shift exchange workflow and cannot be edited.",
+      "exchange row cannot be edited",
+    );
+    const cancelExchange = await api("DELETE", `/hrm/schedules/${exchangeRowId}`, {
+      token: adminToken,
+    });
+    expectError(
+      cancelExchange,
+      409,
+      "Confirmed exchange schedules are managed by the shift exchange workflow and cannot be cancelled directly.",
+      "exchange row cannot be cancelled",
+    );
+    const exchangeRowAfter = await fetchScheduleRow(exchangeRowId);
+    truthy(
+      exchangeRowAfter && !["cancelled", "swapped"].includes(exchangeRowAfter.status),
+      "exchange row remains intact after rejected edit/cancel",
+    );
+  });
+
+  // =========================================================================
+  // Scenario 24 — post-day job: boundaries, outcomes, linking, idempotency
+  // =========================================================================
+  await scenario(24, "Daily post-day job waits for date end, derives worked/attempt/absent outcomes, links attendance, retries overnight shifts and is idempotent", async () => {
+    const e1 = ctx.emp.e1;
+    const e2 = ctx.emp.e2;
+
+    await ensureCompletedRun(W[9]);
+
+    // W10 has not ended at W10 noon: nothing may be processed yet.
+    const earlyCall = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[10], "12:00"),
+    );
+    eq(earlyCall.dates_processed, 0, "job does not process a date that has not ended");
+    eq(earlyCall.details.length, 0, "no run details for uncompleted date");
+    eq(await fetchDailyRun(W[10]), null, "no run row created while date is in progress");
+    eq(
+      await countSchedulesOnDates(ctx.employeeIds as string[], [W[10]]),
+      0,
+      "no schedule rows generated while date is in progress",
+    );
+
+    // Attendance is recorded independently and never creates schedules.
+    const e1In = await HrmWorkforceService.selfClockIn(
+      await employeeRecord(e1.employeeId),
+      "W10 dynamic clock in",
+      empActor(e1),
+      dhakaTime(W[10], "08:58"),
+    );
+    eq(e1In.schedule_id, null, "dynamic clock-in leaves schedule_id null");
+    eq(String(e1In.work_date).slice(0, 10), W[10], "W10 dynamic attendance work_date");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10])).length,
+      0,
+      "clock-in creates no schedule row",
+    );
+    const e1Out = await HrmWorkforceService.selfClockOut(
+      await employeeRecord(e1.employeeId),
+      "W10 dynamic clock out",
+      empActor(e1),
+      dhakaTime(W[10], "17:02"),
+    );
+    eq(e1Out.id, e1In.id, "W10 E1 clock-out keeps attendance id");
+    eq(tsMs(e1Out.clock_in_at), tsMs(e1In.clock_in_at), "W10 E1 clock-out keeps clock-in timestamp");
+    eq(e1Out.status, e1In.status, "W10 E1 clock-out keeps computed attendance status");
+    eq(e1Out.note, "W10 dynamic clock out", "W10 E1 clock-out stores new note");
+    eq(
+      tsMs(e1Out.clock_out_at),
+      tsMs(dhakaTime(W[10], "17:02")),
+      "W10 E1 clock-out stores exact clock-out timestamp",
+    );
+    eq(e1Out.schedule_id, null, "dynamic clock-out keeps schedule_id null");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10])).length,
+      0,
+      "clock-out creates no schedule row",
+    );
+
+    const e2AttRes = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: e2.employeeId,
+        work_date: W[10],
+        clock_in_at: `${W[10]}T13:00:00+06:00`,
+        clock_out_at: `${W[10]}T20:00:00+06:00`,
+        note: "W10 early departure",
+      },
+    });
+    eq(e2AttRes.status, 201, "E2 W10 admin attendance created");
+    const e2AttBefore = e2AttRes.data.record;
+    eq(e2AttBefore.schedule_id, null, "E2 pre-job attendance schedule_id null");
+
+    const x11AttRes = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: x11.employeeId,
+        work_date: W[10],
+        clock_in_at: `${W[10]}T09:00:00+06:00`,
+        status: "absent",
+        note: "W10 absent attendance",
+      },
+    });
+    eq(x11AttRes.status, 201, "x11 W10 absent attendance created");
+    const x11AttBefore = x11AttRes.data.record;
+    eq(x11AttBefore.schedule_id, null, "x11 pre-job attendance schedule_id null");
+
+    const e1AttBefore = await fetchAttendanceForEmployeeDate(e1.employeeId, W[10]);
+    truthy(e1AttBefore, "E1 W10 attendance persisted");
+    eq(
+      await countSchedulesOnDates(ctx.employeeIds as string[], [W[10]]),
+      0,
+      "attendance alone never creates schedule records",
+    );
+
+    // First tick just after Dhaka midnight: complete W10 while overnight x10 is pending.
+    const jobRun1 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[11], "00:05"),
+    );
+    registerRunDate(W[10]);
+    eq(jobRun1.dates_processed, 1, "post-day job processes only W10");
+    eq(jobRun1.details.length, 1, "one run detail for W10");
+    eq(jobRun1.details[0].work_date, W[10], "detail work_date W10");
+    eq(jobRun1.details[0].status, "processing", "pending overnight shift keeps run processing");
+    truthy(jobRun1.details[0].pending >= 1, "at least one pending shift");
+    const runW10a = await fetchDailyRun(W[10]);
+    truthy(runW10a, "W10 daily run row exists");
+    eq(runW10a.status, "processing", "W10 run stored as processing");
+    truthy(
+      String(runW10a.last_error).includes("Waiting for"),
+      "processing run records pending shift message",
+    );
+    eq(runW10a.completed_at, null, "processing run has no completed_at");
+
+    // Worked outcome (normal shift, clock-out >= required end).
+    const e1RowsW10 = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10]);
+    eq(e1RowsW10.length, 1, "E1 W10 single schedule row");
+    const e1RowW10 = e1RowsW10[0];
+    eq(e1RowW10.status, "worked", "normal clock-out after end records worked");
+    eq(e1RowW10.shift_id, dayShiftId, "E1 W10 snapshot shift day");
+    eq(tsMs(e1RowW10.scheduled_start), tsMs(`${W[10]}T09:00:00+06:00`), "E1 W10 start snapshot");
+    eq(tsMs(e1RowW10.scheduled_end), tsMs(`${W[10]}T17:00:00+06:00`), "E1 W10 end snapshot");
+    eq(num(e1RowW10.break_minutes), 0, "E1 W10 break snapshot");
+    eq(e1RowW10.crosses_midnight, false, "E1 W10 crosses snapshot");
+    eq(e1RowW10.created_by, null, "job-created schedule has created_by null");
+    eq(e1RowW10.shift_exchange_request_id, null, "job-created schedule has no exchange link");
+    const e1AttAfter = await fetchAttendanceForEmployeeDate(e1.employeeId, W[10]);
+    assertAttendanceCoreUnchanged(e1AttBefore, e1AttAfter, "E1 W10 attendance after job");
+    eq(e1AttAfter.schedule_id, e1RowW10.id, "job links E1 attendance to created schedule");
+
+    // Attempt outcome (normal shift, early clock-out).
+    const e2RowsW10 = await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[10]);
+    eq(e2RowsW10.length, 1, "E2 W10 single schedule row");
+    const e2RowW10 = e2RowsW10[0];
+    eq(e2RowW10.status, "attempt", "early clock-out records attempt");
+    eq(e2RowW10.shift_id, eveningShiftId, "E2 W10 snapshot shift evening");
+    eq(tsMs(e2RowW10.scheduled_start), tsMs(`${W[10]}T13:00:00+06:00`), "E2 W10 start snapshot");
+    eq(tsMs(e2RowW10.scheduled_end), tsMs(`${W[10]}T21:00:00+06:00`), "E2 W10 end snapshot");
+    const e2AttAfter = await fetchAttendanceForEmployeeDate(e2.employeeId, W[10]);
+    assertAttendanceCoreUnchanged(e2AttBefore, e2AttAfter, "E2 W10 attendance after job");
+    eq(e2AttAfter.schedule_id, e2RowW10.id, "job links E2 attendance to created schedule");
+
+    // Absent outcome from admin attendance status absent.
+    const x11RowsW10 = await fetchScheduleRowsForEmployeeDate(x11.employeeId, W[10]);
+    eq(x11RowsW10.length, 1, "x11 W10 single schedule row");
+    const x11RowW10 = x11RowsW10[0];
+    eq(x11RowW10.status, "absent", "admin absent attendance records absent schedule");
+    eq(x11RowW10.created_by, null, "x11 W10 snapshot created_by null");
+    const x11AttAfter = await fetchAttendanceForEmployeeDate(x11.employeeId, W[10]);
+    assertAttendanceCoreUnchanged(x11AttBefore, x11AttAfter, "x11 W10 attendance after job");
+    eq(x11AttAfter.schedule_id, x11RowW10.id, "job links x11 attendance to created schedule");
+
+    // Off days, termination range, pre-joining range and pending overnight.
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x10.employeeId, W[10])).length,
+      0,
+      "pending overnight employee has no row yet",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x6.employeeId, W[10])).length,
+      0,
+      "weekly-off employee gets no schedule record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x5.employeeId, W[10])).length,
+      0,
+      "x5 non-working day gets no schedule record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x9.employeeId, W[10])).length,
+      0,
+      "x9 non-working day gets no schedule record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x7.employeeId, W[10])).length,
+      0,
+      "post-termination employee gets no schedule record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x8.employeeId, W[10])).length,
+      0,
+      "terminated employee gets no schedule record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x13.employeeId, W[10])).length,
+      0,
+      "pre-joining employee gets no schedule record",
+    );
+
+    // DB-level partial unique index blocks duplicate active records.
+    let dupCode = "";
+    let dupConstraint = "";
+    try {
+      await seedLegacyScheduleWithStatus(e1.employeeId, dayShiftId, W[10], "09:00", "17:00", "assigned");
+    } catch (err: any) {
+      dupCode = String(err?.code ?? "");
+      dupConstraint = String(err?.constraint ?? "");
+    }
+    eq(dupCode, "23505", "unique partial index rejects duplicate active schedule row");
+    truthy(
+      dupConstraint.includes("uq_employee_schedules_record_date"),
+      `duplicate constraint expected uq_employee_schedules_record_date, got ${dupConstraint}`,
+    );
+
+    // Retry while overnight shift is still running: no duplication/mutation.
+    const jobRun2 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[11], "00:10"),
+    );
+    eq(jobRun2.dates_processed, 1, "pending run is retried on next tick");
+    eq(jobRun2.records_created, 0, "pending retry creates no duplicate records");
+    eq(jobRun2.records_updated, 0, "finalized rows are not mutated during pending retry");
+    eq((await fetchDailyRun(W[10])).status, "processing", "run remains processing while pending");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10])).length,
+      1,
+      "E1 row still single after pending retry",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[10])).length,
+      1,
+      "E2 row still single after pending retry",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x11.employeeId, W[10])).length,
+      1,
+      "x11 row still single after pending retry",
+    );
+
+    // Retry after overnight end: x10 finalized and run completes.
+    const jobRun3 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[11], "01:05"),
+    );
+    eq(jobRun3.dates_processed, 1, "overnight retry processes W10");
+    eq(jobRun3.details[0].status, "completed", "run completes once overnight shift ends");
+    eq(jobRun3.details[0].pending, 0, "no pending shifts remain");
+    const runW10b = await fetchDailyRun(W[10]);
+    eq(runW10b.status, "completed", "W10 run stored completed");
+    truthy(runW10b.completed_at, "completed run has completed_at");
+    eq(runW10b.last_error, null, "completed run clears last_error");
+    const x10RowsW10 = await fetchScheduleRowsForEmployeeDate(x10.employeeId, W[10]);
+    eq(x10RowsW10.length, 1, "overnight employee row created after end");
+    const x10RowW10 = x10RowsW10[0];
+    eq(x10RowW10.status, "absent", "no attendance overnight shift records absent");
+    eq(x10RowW10.shift_id, overnightShiftId, "x10 W10 snapshot overnight shift");
+    eq(tsMs(x10RowW10.scheduled_start), tsMs(`${W[10]}T22:00:00+06:00`), "x10 W10 start");
+    eq(tsMs(x10RowW10.scheduled_end), tsMs(`${W[11]}T01:00:00+06:00`), "x10 W10 end");
+    eq(num(x10RowW10.break_minutes), 30, "overnight snapshot break stored");
+    eq(x10RowW10.crosses_midnight, true, "overnight snapshot crosses stored");
+    eq(x10RowW10.created_by, null, "overnight generated row created_by null");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10])).length,
+      1,
+      "E1 row unchanged after overnight completion",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10]))[0].status,
+      "worked",
+      "E1 recorded status unchanged after retry",
+    );
+
+    // Forced failed-run reprocessing: recovery never duplicates or overwrites.
+    await insertDailyRun(W[10], "failed", 3, "simulated failure after partial processing");
+    const jobRun4 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[11], "01:10"),
+    );
+    eq(jobRun4.dates_processed, 1, "failed run date is retried");
+    eq(jobRun4.records_created, 0, "forced reprocessing creates no duplicate records");
+    eq(jobRun4.records_updated, 0, "forced reprocessing does not mutate finalized rows");
+    eq((await fetchDailyRun(W[10])).status, "completed", "failed run recovers to completed");
+    const countsW10 = await Promise.all(
+      [e1, e2, x11, x10].map(async (emp) => {
+        const rows = await fetchScheduleRowsForEmployeeDate(emp.employeeId, W[10]);
+        return rows.length;
+      }),
+    );
+    eq(countsW10.join(","), "1,1,1,1", "exactly one schedule row per employee on W10");
+    const e1AttFinal = await fetchAttendanceForEmployeeDate(e1.employeeId, W[10]);
+    assertAttendanceCoreUnchanged(e1AttBefore, e1AttFinal, "E1 W10 attendance after reprocess");
+    eq(e1AttFinal.schedule_id, e1RowW10.id, "E1 attendance link preserved after reprocess");
+    const e2AttFinal = await fetchAttendanceForEmployeeDate(e2.employeeId, W[10]);
+    assertAttendanceCoreUnchanged(e2AttBefore, e2AttFinal, "E2 W10 attendance after reprocess");
+    eq(e2AttFinal.schedule_id, e2RowW10.id, "E2 attendance link preserved after reprocess");
+    const x11AttFinal = await fetchAttendanceForEmployeeDate(x11.employeeId, W[10]);
+    assertAttendanceCoreUnchanged(x11AttBefore, x11AttFinal, "x11 W10 attendance after reprocess");
+    eq(x11AttFinal.schedule_id, x11RowW10.id, "x11 attendance link preserved after reprocess");
+  });
+
+  // =========================================================================
+  // Scenario 25 — suppression rules, leave/holiday and failed-run recovery
+  // =========================================================================
+  await scenario(25, "Daily job skips holidays, approved full-day leave and cancelled/swapped rows, preserves finalized legacy rows, and recovers failed runs", async () => {
+    const e1 = ctx.emp.e1;
+    const e2 = ctx.emp.e2;
+
+    await ensureCompletedRun(W[9]);
+    await ensureCompletedRun(W[10]);
+
+    // W11: cancelled/swapped exceptions, leave day, finalized legacy row.
+    const x6CancelledW11 = await seedLegacyScheduleWithStatus(
+      x6.employeeId,
+      dayShiftId,
+      W[11],
+      "09:00",
+      "17:00",
+      "cancelled",
+    );
+    const x11SwappedW11 = await seedLegacyScheduleWithStatus(
+      x11.employeeId,
+      dayShiftId,
+      W[11],
+      "09:00",
+      "17:00",
+      "swapped",
+    );
+    await applyAndApproveLeave(
+      adminToken,
+      e2.token,
+      unpaidType.id,
+      W[11],
+      "E2E daily job leave W11",
+    );
+    const e2LeaveAttW11 = await fetchAttendanceForEmployeeDate(e2.employeeId, W[11]);
+    truthy(e2LeaveAttW11 && e2LeaveAttW11.status === "absent", "leave sync records absent attendance W11");
+    eq(e2LeaveAttW11.clock_out_at, null, "leave attendance has no clock-out");
+
+    const x12CompletedW11 = await seedLegacyScheduleWithStatus(
+      x12.employeeId,
+      dayShiftId,
+      W[11],
+      "09:00",
+      "17:00",
+      "completed",
+    );
+    const x12CompletedBefore = await fetchScheduleRow(x12CompletedW11);
+    const x12AttResW11 = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: x12.employeeId,
+        work_date: W[11],
+        clock_in_at: `${W[11]}T09:00:00+06:00`,
+        clock_out_at: `${W[11]}T17:05:00+06:00`,
+        note: "legacy completed row attendance",
+      },
+    });
+    eq(x12AttResW11.status, 201, "x12 W11 attendance created");
+    const x12AttBeforeW11 = x12AttResW11.data.record;
+    eq(x12AttBeforeW11.schedule_id, x12CompletedW11, "x12 attendance points to legacy completed row");
+
+    const jobW11 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[12], "01:05"),
+    );
+    registerRunDate(W[11]);
+    eq(jobW11.dates_processed, 1, "post-day job processes W11");
+    eq(jobW11.details[0].work_date, W[11], "W11 detail date");
+    eq(jobW11.details[0].status, "completed", "W11 run completed");
+
+    const e1RowsW11 = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[11]);
+    eq(e1RowsW11.length, 1, "E1 W11 schedule row created");
+    eq(e1RowsW11[0].status, "absent", "no-show working day records absent");
+    eq(e1RowsW11[0].created_by, null, "absent generated row created_by null");
+    eq(e1RowsW11[0].shift_id, dayShiftId, "E1 W11 snapshot day shift");
+    eq(tsMs(e1RowsW11[0].scheduled_start), tsMs(`${W[11]}T09:00:00+06:00`), "E1 W11 start");
+    eq(tsMs(e1RowsW11[0].scheduled_end), tsMs(`${W[11]}T17:00:00+06:00`), "E1 W11 end");
+    eq(num(e1RowsW11[0].break_minutes), 0, "E1 W11 break snapshot");
+    eq(e1RowsW11[0].crosses_midnight, false, "E1 W11 crosses snapshot");
+
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[11])).length,
+      0,
+      "approved full-day leave produces no schedule record",
+    );
+    const e2LeaveAttAfterW11 = await fetchAttendanceForEmployeeDate(e2.employeeId, W[11]);
+    assertAttendanceCoreUnchanged(e2LeaveAttW11, e2LeaveAttAfterW11, "E2 W11 leave attendance preserved");
+    eq(e2LeaveAttAfterW11.schedule_id, null, "leave attendance remains unlinked without schedule row");
+
+    const x6RowsW11 = await fetchScheduleRowsForEmployeeDate(x6.employeeId, W[11]);
+    eq(x6RowsW11.length, 1, "cancelled legacy row suppresses generated schedule");
+    eq(x6RowsW11[0].id, x6CancelledW11, "x6 W11 row is the legacy cancelled row");
+    eq(x6RowsW11[0].status, "cancelled", "x6 W11 cancelled status unchanged");
+
+    const x11RowsW11 = await fetchScheduleRowsForEmployeeDate(x11.employeeId, W[11]);
+    eq(x11RowsW11.length, 1, "swapped legacy row suppresses generated schedule");
+    eq(x11RowsW11[0].id, x11SwappedW11, "x11 W11 row is the legacy swapped row");
+    eq(x11RowsW11[0].status, "swapped", "x11 W11 swapped status unchanged");
+
+    const x12RowsW11 = await fetchScheduleRowsForEmployeeDate(x12.employeeId, W[11]);
+    eq(x12RowsW11.length, 1, "finalized completed row keeps single legacy row");
+    eq(x12RowsW11[0].id, x12CompletedW11, "x12 W11 row is legacy completed row");
+    eq(x12RowsW11[0].status, "completed", "completed legacy status unchanged");
+    const x12CompletedAfter = await fetchScheduleRow(x12CompletedW11);
+    eq(
+      tsMs(x12CompletedAfter.scheduled_start),
+      tsMs(x12CompletedBefore.scheduled_start),
+      "completed row start not mutated",
+    );
+    eq(
+      tsMs(x12CompletedAfter.scheduled_end),
+      tsMs(x12CompletedBefore.scheduled_end),
+      "completed row end not mutated",
+    );
+    eq(
+      tsMs(x12CompletedAfter.updated_at),
+      tsMs(x12CompletedBefore.updated_at),
+      "completed row updated_at not mutated",
+    );
+    const x12AttAfterW11 = await fetchAttendanceForEmployeeDate(x12.employeeId, W[11]);
+    assertAttendanceCoreUnchanged(x12AttBeforeW11, x12AttAfterW11, "x12 W11 attendance preserved");
+    eq(x12AttAfterW11.schedule_id, x12AttBeforeW11.schedule_id, "x12 attendance link unchanged");
+
+    const x10RowsW11 = await fetchScheduleRowsForEmployeeDate(x10.employeeId, W[11]);
+    eq(x10RowsW11.length, 1, "x10 W11 overnight row created after end");
+    eq(x10RowsW11[0].status, "absent", "x10 W11 absent");
+    eq(x10RowsW11[0].shift_id, overnightShiftId, "x10 W11 overnight shift");
+    eq(tsMs(x10RowsW11[0].scheduled_end), tsMs(`${W[12]}T01:00:00+06:00`), "x10 W11 overnight end");
+    eq(num(x10RowsW11[0].break_minutes), 30, "x10 W11 break snapshot");
+    eq(x10RowsW11[0].crosses_midnight, true, "x10 W11 crosses snapshot");
+
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x13.employeeId, W[11])).length,
+      0,
+      "pre-joining date W11 produces no schedule record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x5.employeeId, W[11])).length,
+      0,
+      "x5 off W11 produces no record",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x9.employeeId, W[11])).length,
+      0,
+      "x9 off W11 produces no record",
+    );
+
+    // W12 holiday + simulated failed run recovery.
+    const holidayW12 = await api("POST", "/hrm/holidays", {
+      token: adminToken,
+      body: { holiday_date: W[12], name: `E2E Job Holiday ${RUN_ID}`, is_paid: true },
+    });
+    eq(holidayW12.status, 201, "create W12 holiday");
+    await insertDailyRun(W[12], "failed", 1, "E2E simulated job failure");
+    registerRunDate(W[12]);
+
+    const jobW12 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[13], "01:05"),
+    );
+    eq(jobW12.dates_processed, 1, "failed W12 run retried after date end");
+    eq(jobW12.details[0].work_date, W[12], "W12 detail date");
+    eq(jobW12.details[0].status, "completed", "failed W12 run recovered to completed");
+    const runW12 = await fetchDailyRun(W[12]);
+    eq(runW12.status, "completed", "W12 run completed");
+    eq(num(runW12.attempts), 2, "failed run attempts incremented on retry");
+    eq(runW12.last_error, null, "recovered run clears last_error");
+    truthy(runW12.completed_at, "recovered run sets completed_at");
+    eq(
+      await countSchedulesOnDates(ctx.employeeIds as string[], [W[12]]),
+      0,
+      "holiday creates no schedule records for any employee",
+    );
+
+    // Current date W13 must not be processed at W13 01:05.
+    eq(await fetchDailyRun(W[13]), null, "current date W13 has no daily run yet");
+    eq(
+      await countSchedulesOnDates(ctx.employeeIds as string[], [W[13]]),
+      0,
+      "current date W13 has no recorded schedules yet",
+    );
+
+    const e2LeaveAttFinal = await fetchAttendanceForEmployeeDate(e2.employeeId, W[11]);
+    assertAttendanceCoreUnchanged(e2LeaveAttW11, e2LeaveAttFinal, "E2 leave attendance preserved after holiday run");
+            const x12AttFinalW11 = await fetchAttendanceForEmployeeDate(x12.employeeId, W[11]);
+    assertAttendanceCoreUnchanged(x12AttBeforeW11, x12AttFinalW11, "x12 attendance preserved after holiday run");
+  });
+
+  // =========================================================================
+  // Scenario 26 — immutability, explicit rows, gaps, exchange & special day
+  // =========================================================================
+  await scenario(26, "Config changes never mutate recorded rows; legacy explicit timings, gap recovery, exchanged-row outcomes and special working days are recorded correctly", async () => {
+    const e1 = ctx.emp.e1;
+    const e2 = ctx.emp.e2;
+    const e3 = ctx.emp.e3;
+
+    await ensureCompletedRun(W[12]);
+
+    // Switch E1's recurring config after W10/W11 rows are already recorded.
+    await setEmployeeWorkConfig(
+      adminToken,
+      e1.employeeId,
+      { assigned_shift_id: eveningShiftId, working_days: allWeekdays },
+      "E1 recurring pattern switched to evening",
+    );
+    const e1W10AfterConfig = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[10]);
+    eq(e1W10AfterConfig.length, 1, "E1 W10 still one recorded row");
+    eq(e1W10AfterConfig[0].shift_id, dayShiftId, "old W10 row keeps original day shift");
+    eq(
+      tsMs(e1W10AfterConfig[0].scheduled_start),
+      tsMs(`${W[10]}T09:00:00+06:00`),
+      "old W10 row start immutable after config change",
+    );
+    eq(
+      tsMs(e1W10AfterConfig[0].scheduled_end),
+      tsMs(`${W[10]}T17:00:00+06:00`),
+      "old W10 row end immutable after config change",
+    );
+    eq(e1W10AfterConfig[0].status, "worked", "old W10 row status unchanged after config change");
+    const e1W11AfterConfig = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[11]);
+    eq(e1W11AfterConfig.length, 1, "E1 W11 still one recorded row");
+    eq(e1W11AfterConfig[0].shift_id, dayShiftId, "old W11 row keeps original day shift");
+    eq(
+      tsMs(e1W11AfterConfig[0].scheduled_end),
+      tsMs(`${W[11]}T17:00:00+06:00`),
+      "old W11 row end immutable after config change",
+    );
+
+    // W13: E1 evening attendance, x12 incomplete clock-in, x11 explicit legacy timing.
+    const e1AttW13Res = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: e1.employeeId,
+        work_date: W[13],
+        clock_in_at: `${W[13]}T13:00:00+06:00`,
+        clock_out_at: `${W[13]}T21:05:00+06:00`,
+        note: "W13 new evening config",
+      },
+    });
+    eq(e1AttW13Res.status, 201, "E1 W13 attendance under new evening config");
+    const e1AttBeforeW13 = e1AttW13Res.data.record;
+    eq(e1AttBeforeW13.schedule_id, null, "E1 W13 attendance initially unlinked");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[13])).length,
+      0,
+      "E1 W13 attendance creates no schedule row",
+    );
+
+    const x12AttW13Res = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: x12.employeeId,
+        work_date: W[13],
+        clock_in_at: `${W[13]}T09:00:00+06:00`,
+        note: "W13 open clock-in",
+      },
+    });
+    eq(x12AttW13Res.status, 201, "x12 W13 open attendance created");
+    const x12AttBeforeW13 = x12AttW13Res.data.record;
+    eq(x12AttBeforeW13.schedule_id, null, "x12 W13 attendance initially unlinked");
+
+    const x11AttW13Res = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: x11.employeeId,
+        work_date: W[13],
+        clock_in_at: `${W[13]}T10:00:00+06:00`,
+        clock_out_at: `${W[13]}T17:30:00+06:00`,
+        note: "W13 explicit timing test",
+      },
+    });
+    eq(x11AttW13Res.status, 201, "x11 W13 attendance created before explicit row");
+    const x11AttBeforeW13 = x11AttW13Res.data.record;
+    eq(x11AttBeforeW13.schedule_id, null, "x11 W13 attendance initially unlinked");
+    const x11LegacyW13 = await seedLegacyScheduleWithStatus(
+      x11.employeeId,
+      dayShiftId,
+      W[13],
+      "10:00",
+      "18:00",
+      "assigned",
+    );
+
+    const jobW13 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[14], "01:05"),
+    );
+    registerRunDate(W[13]);
+    eq(jobW13.dates_processed, 1, "post-day job processes W13");
+    eq(jobW13.details[0].work_date, W[13], "W13 detail date");
+    eq(jobW13.details[0].status, "completed", "W13 run completed");
+
+    const e1RowsW13 = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[13]);
+    eq(e1RowsW13.length, 1, "E1 W13 single row");
+    const e1RowW13 = e1RowsW13[0];
+    eq(e1RowW13.status, "worked", "E1 W13 evening clock-out records worked");
+    eq(e1RowW13.shift_id, eveningShiftId, "E1 W13 uses new evening shift");
+    eq(tsMs(e1RowW13.scheduled_start), tsMs(`${W[13]}T13:00:00+06:00`), "E1 W13 evening start");
+    eq(tsMs(e1RowW13.scheduled_end), tsMs(`${W[13]}T21:00:00+06:00`), "E1 W13 evening end");
+    eq(e1RowW13.created_by, null, "E1 W13 generated created_by null");
+    const e1AttAfterW13 = await fetchAttendanceForEmployeeDate(e1.employeeId, W[13]);
+    assertAttendanceCoreUnchanged(e1AttBeforeW13, e1AttAfterW13, "E1 W13 attendance after job");
+    eq(e1AttAfterW13.schedule_id, e1RowW13.id, "E1 W13 attendance linked to row");
+
+    const x12RowsW13 = await fetchScheduleRowsForEmployeeDate(x12.employeeId, W[13]);
+    eq(x12RowsW13.length, 1, "x12 W13 single generated row");
+    const x12RowW13 = x12RowsW13[0];
+    eq(x12RowW13.status, "attempt", "clocked-in without clock-out records attempt");
+    eq(x12RowW13.shift_id, dayShiftId, "x12 W13 day shift");
+    eq(x12RowW13.created_by, null, "x12 W13 created_by null");
+    const x12AttAfterW13 = await fetchAttendanceForEmployeeDate(x12.employeeId, W[13]);
+    assertAttendanceCoreUnchanged(x12AttBeforeW13, x12AttAfterW13, "x12 W13 attendance after job");
+    eq(x12AttAfterW13.schedule_id, x12RowW13.id, "x12 W13 attendance linked to row");
+
+    const x11RowsW13 = await fetchScheduleRowsForEmployeeDate(x11.employeeId, W[13]);
+    eq(x11RowsW13.length, 1, "x11 W13 single legacy row");
+    const x11RowW13 = x11RowsW13[0];
+    eq(x11RowW13.id, x11LegacyW13, "x11 W13 row is seeded legacy row");
+    eq(x11RowW13.status, "attempt", "legacy explicit row uses stored 18:00 end -> attempt");
+    eq(x11RowW13.shift_id, dayShiftId, "x11 W13 legacy shift unchanged");
+    eq(
+      tsMs(x11RowW13.scheduled_start),
+      tsMs(`${W[13]}T10:00:00+06:00`),
+      "legacy row stored start kept",
+    );
+    eq(
+      tsMs(x11RowW13.scheduled_end),
+      tsMs(`${W[13]}T18:00:00+06:00`),
+      "legacy row stored end kept",
+    );
+    const x11AttAfterW13 = await fetchAttendanceForEmployeeDate(x11.employeeId, W[13]);
+    assertAttendanceCoreUnchanged(x11AttBeforeW13, x11AttAfterW13, "x11 W13 attendance after job");
+    eq(x11AttAfterW13.schedule_id, x11LegacyW13, "job links x11 attendance to legacy explicit row");
+
+    const x6RowsW13 = await fetchScheduleRowsForEmployeeDate(x6.employeeId, W[13]);
+    eq(x6RowsW13.length, 1, "x6 W13 generated row");
+    eq(x6RowsW13[0].status, "absent", "x6 W13 no-show absent");
+    const e2RowsW13 = await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[13]);
+    eq(e2RowsW13.length, 1, "E2 W13 generated row");
+    eq(e2RowsW13[0].status, "absent", "E2 W13 no-show absent");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x5.employeeId, W[13])).length,
+      0,
+      "x5 off W13 produces no row",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x9.employeeId, W[13])).length,
+      0,
+      "x9 off W13 produces no row",
+    );
+    const x13RowsW13 = await fetchScheduleRowsForEmployeeDate(x13.employeeId, W[13]);
+    eq(x13RowsW13.length, 1, "employee joined W13 gets schedule record on joining date");
+    eq(x13RowsW13[0].status, "absent", "x13 W13 no-show absent");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x7.employeeId, W[13])).length,
+      0,
+      "x7 outside employment range produces no W13 row",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x8.employeeId, W[13])).length,
+      0,
+      "x8 terminated produces no W13 row",
+    );
+    const x10RowsW13 = await fetchScheduleRowsForEmployeeDate(x10.employeeId, W[13]);
+    eq(x10RowsW13.length, 1, "x10 W13 overnight row exists");
+    eq(x10RowsW13[0].status, "absent", "x10 W13 absent");
+    eq(x10RowsW13[0].shift_id, overnightShiftId, "x10 W13 overnight shift");
+    eq(
+      tsMs(x10RowsW13[0].scheduled_end),
+      tsMs(`${W[14]}T01:00:00+06:00`),
+      "x10 W13 overnight end",
+    );
+    eq(num(x10RowsW13[0].break_minutes), 30, "x10 W13 break snapshot");
+    eq(x10RowsW13[0].crosses_midnight, true, "x10 W13 crosses snapshot");
+
+    // Gap recovery: W14 and W15 have no run rows yet; jumping to W16 01:05 processes both.
+    const jobGap = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[16], "01:05"),
+    );
+    registerRunDate(W[14]);
+    registerRunDate(W[15]);
+    eq(jobGap.dates_processed, 2, "gap dates W14 and W15 processed together");
+    eq(
+      jobGap.details.map((d) => d.work_date).join(","),
+      `${W[14]},${W[15]}`,
+      "gap details ordered W14,W15",
+    );
+    truthy(
+      jobGap.details.every((d) => d.status === "completed"),
+      "gap date runs complete",
+    );
+
+    const x9RowsW14 = await fetchScheduleRowsForEmployeeDate(x9.employeeId, W[14]);
+    eq(x9RowsW14.length, 1, "x9 works W14 (weekday W0)");
+    eq(x9RowsW14[0].status, "absent", "x9 W14 absent");
+    eq(x9RowsW14[0].shift_id, dayShiftId, "x9 W14 uses assigned day shift");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x9.employeeId, W[15])).length,
+      0,
+      "x9 off W15 produces no row",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x5.employeeId, W[14])).length,
+      0,
+      "x5 off W14 produces no row",
+    );
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x5.employeeId, W[15])).length,
+      0,
+      "x5 off W15 produces no row",
+    );
+    for (const date of [W[14], W[15]]) {
+      const x10Rows = await fetchScheduleRowsForEmployeeDate(x10.employeeId, date);
+      eq(x10Rows.length, 1, `x10 has one row on ${date}`);
+      eq(x10Rows[0].status, "absent", `x10 absent on ${date}`);
+    }
+    const e1RowsW14 = await fetchScheduleRowsForEmployeeDate(e1.employeeId, W[14]);
+    eq(e1RowsW14.length, 1, "E1 W14 row exists");
+    eq(e1RowsW14[0].shift_id, eveningShiftId, "E1 W14 follows updated evening config");
+    eq(e1RowsW14[0].status, "absent", "E1 W14 absent");
+
+    // W16 exchange x6 <-> E2: pre-existing attendance links to exchange row, partial clock-in -> attempt.
+    const x6AttW16Res = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: x6.employeeId,
+        work_date: W[16],
+        clock_in_at: `${W[16]}T12:50:00+06:00`,
+        clock_out_at: `${W[16]}T21:10:00+06:00`,
+        note: "W16 pre-exchange attendance",
+      },
+    });
+    eq(x6AttW16Res.status, 201, "x6 W16 attendance created before exchange");
+    const x6AttW16Before = x6AttW16Res.data.record;
+    eq(x6AttW16Before.schedule_id, null, "x6 W16 pre-exchange attendance unlinked");
+    eq(
+      (await fetchScheduleRowsForEmployeeDate(x6.employeeId, W[16])).length,
+      0,
+      "x6 W16 has no schedule row before exchange",
+    );
+
+    const reqW16 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: x6.token,
+      body: {
+        work_date: W[16],
+        target_employee_id: e2.employeeId,
+        requester_note: "W16 daily-job exchange",
+      },
+    });
+    eq(reqW16.status, 201, "x6 creates W16 exchange request");
+    const reqW16Id = reqW16.data.request.id as string;
+    eq(reqW16.data.request.status, "pending_target", "W16 request pending_target");
+    const targetTokenW16 = await notificationToken(e2.token, "hrm_shift_exchange_requested");
+    const acceptW16 = await api("POST", `/hrm/shift-tokens/${targetTokenW16}/respond`, {
+      token: e2.token,
+      body: { action: "accept", note: "accept W16" },
+    });
+    eq(acceptW16.status, 200, "W16 target accepts");
+    eq(acceptW16.data.request.status, "pending_approval", "W16 pending_approval");
+    const approverTokenW16 = await notificationToken(
+      e3.token,
+      "hrm_shift_exchange_pending_approval",
+    );
+    const approveW16 = await api("POST", `/hrm/shift-tokens/${approverTokenW16}/respond`, {
+      token: e3.token,
+      body: { action: "approve", note: "approve W16" },
+    });
+    eq(approveW16.status, 200, "W16 approver approves");
+    eq(approveW16.data.request.status, "approved", "W16 request approved");
+    const rowsW16Ex = await query<any>(
+      `SELECT * FROM employee_schedules
+       WHERE shift_exchange_request_id = $1 AND work_date = $2::date`,
+      [reqW16Id, W[16]],
+    );
+    eq(rowsW16Ex.rows.length, 2, "W16 approval creates exactly two exchange rows");
+    const x6ExW16 = rowsW16Ex.rows.find((r) => r.employee_id === x6.employeeId);
+    const e2ExW16 = rowsW16Ex.rows.find((r) => r.employee_id === e2.employeeId);
+    truthy(x6ExW16 && e2ExW16, "W16 exchange rows exist for both employees");
+    eq(x6ExW16.shift_id, eveningShiftId, "x6 W16 exchange row uses E2 evening shift");
+    eq(e2ExW16.shift_id, dayShiftId, "E2 W16 exchange row uses x6 day shift");
+    eq(x6ExW16.status, "assigned", "x6 W16 exchange row assigned");
+    eq(e2ExW16.status, "assigned", "E2 W16 exchange row assigned");
+
+    const e2AttW16Res = await api("POST", "/hrm/attendance", {
+      token: adminToken,
+      body: {
+        employee_id: e2.employeeId,
+        work_date: W[16],
+        clock_in_at: `${W[16]}T08:55:00+06:00`,
+        note: "W16 partial attendance",
+      },
+    });
+    eq(e2AttW16Res.status, 201, "E2 W16 partial attendance created");
+    const e2AttW16Before = e2AttW16Res.data.record;
+    eq(e2AttW16Before.schedule_id, e2ExW16.id, "E2 partial attendance linked to exchange row on create");
+    eq(
+      (await fetchScheduleRow(e2ExW16.id)).status,
+      "assigned",
+      "partial clock-in keeps exchange row assigned until day closes",
+    );
+
+    const x6AttBeforeJobW16 = await fetchAttendanceForEmployeeDate(x6.employeeId, W[16]);
+    eq(x6AttBeforeJobW16.schedule_id, null, "x6 W16 attendance still unlinked before job");
+
+    const jobW16 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[17], "01:05"),
+    );
+    registerRunDate(W[16]);
+    eq(jobW16.dates_processed, 1, "post-day job processes W16");
+    eq(jobW16.details[0].work_date, W[16], "W16 detail date");
+    eq(jobW16.details[0].status, "completed", "W16 run completed");
+
+    const x6RowsW16 = await fetchScheduleRowsForEmployeeDate(x6.employeeId, W[16]);
+    eq(x6RowsW16.length, 1, "x6 W16 has only its exchange row");
+    eq(x6RowsW16[0].id, x6ExW16.id, "x6 W16 row remains exchange row");
+    eq(x6RowsW16[0].status, "worked", "exchange row clock-out >= end records worked");
+    eq(tsMs(x6RowsW16[0].scheduled_start), tsMs(`${W[16]}T13:00:00+06:00`), "x6 exchange start");
+    eq(tsMs(x6RowsW16[0].scheduled_end), tsMs(`${W[16]}T21:00:00+06:00`), "x6 exchange end");
+    eq(num(x6RowsW16[0].break_minutes), 0, "x6 exchange break snapshot");
+    eq(x6RowsW16[0].crosses_midnight, false, "x6 exchange crosses snapshot");
+    const x6AttW16After = await fetchAttendanceForEmployeeDate(x6.employeeId, W[16]);
+    assertAttendanceCoreUnchanged(x6AttW16Before, x6AttW16After, "x6 W16 attendance after job");
+    eq(x6AttW16After.schedule_id, x6ExW16.id, "job links x6 W16 attendance to exchange row");
+
+    const e2RowsW16 = await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[16]);
+    eq(e2RowsW16.length, 1, "E2 W16 has only its exchange row");
+    eq(e2RowsW16[0].id, e2ExW16.id, "E2 W16 row remains exchange row");
+    eq(e2RowsW16[0].status, "attempt", "exchange row clocked-in without clock-out records attempt");
+    const e2AttW16After = await fetchAttendanceForEmployeeDate(e2.employeeId, W[16]);
+    assertAttendanceCoreUnchanged(e2AttW16Before, e2AttW16After, "E2 W16 attendance after job");
+    eq(e2AttW16After.schedule_id, e2ExW16.id, "E2 attendance remains linked to exchange row");
+
+    const totalW16Rows = await query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM employee_schedules
+       WHERE employee_id = ANY($1::uuid[]) AND work_date = $2::date`,
+      [[x6.employeeId, e2.employeeId], W[16]],
+    );
+    eq(totalW16Rows.rows[0].count, 2, "exchange jobs create no extra schedule rows on W16");
+
+    const x5RowsW16 = await fetchScheduleRowsForEmployeeDate(x5.employeeId, W[16]);
+    eq(x5RowsW16.length, 1, "x5 works W16 (weekday W9)");
+    eq(x5RowsW16[0].status, "absent", "x5 W16 absent");
+    eq(x5RowsW16[0].shift_id, nonOverlapShiftId, "x5 W16 non-overlap shift");
+    eq(tsMs(x5RowsW16[0].scheduled_start), tsMs(`${W[16]}T18:00:00+06:00`), "x5 W16 start");
+    eq(tsMs(x5RowsW16[0].scheduled_end), tsMs(`${W[16]}T22:00:00+06:00`), "x5 W16 end");
+    eq(num(x5RowsW16[0].break_minutes), 0, "x5 W16 break snapshot");
+    eq(x5RowsW16[0].crosses_midnight, false, "x5 W16 crosses snapshot");
+    const x9RowsW16 = await fetchScheduleRowsForEmployeeDate(x9.employeeId, W[16]);
+    eq(x9RowsW16.length, 1, "x9 works W16");
+    eq(x9RowsW16[0].status, "absent", "x9 W16 absent");
+    eq(x9RowsW16[0].shift_id, dayShiftId, "x9 W16 day shift");
+
+    // W17 special working day overrides x6 weekly off; exchange rows with no attendance become absent.
+    const specialW17 = await api("POST", "/hrm/special-working-days", {
+      token: adminToken,
+      body: {
+        work_date: W[17],
+        name: `E2E Special Working Day ${RUN_ID}`,
+        note: "W17 special working day",
+      },
+    });
+    eq(specialW17.status, 201, "create W17 special working day");
+
+    const reqW17 = await api("POST", "/hrm/me/shift-exchanges", {
+      token: x6.token,
+      body: {
+        work_date: W[17],
+        target_employee_id: e2.employeeId,
+        requester_note: "W17 special-day exchange",
+      },
+    });
+    eq(reqW17.status, 201, "special working day allows x6 exchange on normally off weekday");
+    const reqW17Id = reqW17.data.request.id as string;
+    eq(String(reqW17.data.request.work_date).slice(0, 10), W[17], "W17 exchange date snapshot");
+    eq(reqW17.data.request.requester_shift_name, `E2E Day ${RUN_ID}`, "W17 requester day shift snapshot");
+    eq(reqW17.data.request.target_shift_name, `E2E Evening ${RUN_ID}`, "W17 target evening shift snapshot");
+    const targetTokenW17 = await notificationToken(e2.token, "hrm_shift_exchange_requested");
+    const acceptW17 = await api("POST", `/hrm/shift-tokens/${targetTokenW17}/respond`, {
+      token: e2.token,
+      body: { action: "accept", note: "accept W17" },
+    });
+    eq(acceptW17.status, 200, "W17 target accepts");
+    const approverTokenW17 = await notificationToken(
+      e3.token,
+      "hrm_shift_exchange_pending_approval",
+    );
+    const approveW17 = await api("POST", `/hrm/shift-tokens/${approverTokenW17}/respond`, {
+      token: e3.token,
+      body: { action: "approve", note: "approve W17" },
+    });
+    eq(approveW17.status, 200, "W17 approver approves");
+    eq(approveW17.data.request.status, "approved", "W17 request approved");
+
+    const rowsW17Ex = await query<any>(
+      `SELECT * FROM employee_schedules
+       WHERE shift_exchange_request_id = $1 AND work_date = $2::date`,
+      [reqW17Id, W[17]],
+    );
+    eq(rowsW17Ex.rows.length, 2, "W17 approval creates exactly two exchange rows");
+    const x6ExW17 = rowsW17Ex.rows.find((r) => r.employee_id === x6.employeeId);
+    const e2ExW17 = rowsW17Ex.rows.find((r) => r.employee_id === e2.employeeId);
+    truthy(x6ExW17 && e2ExW17, "W17 exchange rows exist for both employees");
+
+    const jobW17 = await HrmWorkforceService.runDailyScheduleRecordJob(
+      dhakaTime(W[18], "01:05"),
+    );
+    registerRunDate(W[17]);
+    eq(jobW17.dates_processed, 1, "post-day job processes W17");
+    eq(jobW17.details[0].work_date, W[17], "W17 detail date");
+    eq(jobW17.details[0].status, "completed", "W17 run completed");
+
+    const x6RowsW17 = await fetchScheduleRowsForEmployeeDate(x6.employeeId, W[17]);
+    eq(x6RowsW17.length, 1, "x6 W17 single exchange row");
+    eq(x6RowsW17[0].id, x6ExW17.id, "x6 W17 row remains exchange row");
+    eq(x6RowsW17[0].status, "absent", "exchange row with no attendance records absent");
+    eq(x6RowsW17[0].shift_id, eveningShiftId, "x6 W17 receives E2 evening shift");
+    eq(
+      tsMs(x6RowsW17[0].scheduled_start),
+      tsMs(`${W[17]}T13:00:00+06:00`),
+      "x6 W17 exchange start",
+    );
+    const e2RowsW17 = await fetchScheduleRowsForEmployeeDate(e2.employeeId, W[17]);
+    eq(e2RowsW17.length, 1, "E2 W17 single exchange row");
+    eq(e2RowsW17[0].id, e2ExW17.id, "E2 W17 row remains exchange row");
+    eq(e2RowsW17[0].status, "absent", "E2 W17 exchange row records absent");
+    eq(e2RowsW17[0].shift_id, dayShiftId, "E2 W17 receives x6 day shift");
+    eq(
+      tsMs(e2RowsW17[0].scheduled_start),
+      tsMs(`${W[17]}T09:00:00+06:00`),
+      "E2 W17 exchange start",
+    );
+    const e2AttW17 = await fetchAttendanceForEmployeeDate(e2.employeeId, W[17]);
+    eq(e2AttW17, null, "absent exchange does not fabricate attendance");
+
+    // Final invariant: no extra rows for W17 exchange pair.
+    const totalW17Rows = await query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM employee_schedules
+       WHERE employee_id = ANY($1::uuid[]) AND work_date = $2::date`,
+      [[x6.employeeId, e2.employeeId], W[17]],
+    );
+    eq(totalW17Rows.rows[0].count, 2, "exchange outcomes create no duplicate rows on W17");
   });
 
   // -------------------------------------------------------------------------

@@ -206,9 +206,35 @@ export const updateMemberBodySchema = z
     isVerified: data.is_verified,
   }));
 
+const optionalBooleanQuery = z.preprocess(
+  (v) => {
+    if (v === undefined || v === null || v === "") return undefined;
+    if (v === true || v === "true" || v === "1") return true;
+    if (v === false || v === "false" || v === "0") return false;
+    return v;
+  },
+  z.boolean().optional(),
+);
+
 export const listUsersQuerySchema = z.object({
   role: z.enum(["customer", "employee", "admin"]).optional(),
   search: z.string().trim().max(120).optional(),
+  is_verified: optionalBooleanQuery,
+  is_active: optionalBooleanQuery,
+  sort_by: z
+    .enum([
+      "created_at",
+      "updated_at",
+      "full_name",
+      "email",
+      "role",
+      "last_login_at",
+      "is_active",
+      "is_verified",
+    ])
+    .optional()
+    .default("created_at"),
+  sort_dir: z.enum(["asc", "desc"]).optional().default("desc"),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });

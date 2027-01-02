@@ -2,6 +2,7 @@ import type { PoolClient } from "pg";
 import {
   HrmWorkforceModel,
   type HolidayRecord,
+  type ScheduleStatus,
   type ScheduleWithDetails,
   type ShiftRecord,
 } from "../../models/hrm/workforce.model";
@@ -42,6 +43,8 @@ export interface EmployeeWorkConfig {
   employmentType: string;
   /** 0 = Sunday ... 6 = Saturday. Null = no weekly pattern configured (legacy). */
   workingDays: number[] | null;
+  /** 0 = Sunday ... 6 = Saturday. Configured weekend days (never normal working days). */
+  weekendDays: number[];
   shift: EffectiveShiftConfig;
 }
 
@@ -50,6 +53,7 @@ export interface WorkConfigSourceRow {
   employment_type?: string | null;
   assigned_shift_id?: string | null;
   working_days?: number[] | null;
+  weekend_days?: number[] | null;
   schedule_start_time?: string | null;
   schedule_end_time?: string | null;
   schedule_break_minutes?: number | null;
@@ -66,7 +70,7 @@ export interface WorkConfigSourceRow {
   shift_grace_early_minutes?: number | null;
 }
 
-export interface ResolvedSchedule {
+export type ResolvedSchedule = {
   scheduleId: string | null;
   shiftId: string | null;
   workDate: string;
@@ -76,25 +80,48 @@ export interface ResolvedSchedule {
   breakMinutes: number;
   graceLateMinutes: number;
   graceEarlyMinutes: number;
-  status: "assigned" | "completed" | "cancelled" | "swapped";
-  source: "explicit" | "weekly_pattern";
+  status: ScheduleStatus;
+  source: "exchange" | "explicit" | "weekly_pattern";
   crossesMidnight: boolean;
-}
+  employmentType: string;
+  shiftExchangeRequestId: string | null;
+};
 
 export interface ResolvedCalendarDay {
   date: string;
   resolved: ResolvedSchedule | null;
-  explicitStatus: "assigned" | "completed" | "cancelled" | "swapped" | null;
+  explicitStatus: ScheduleStatus | null;
   explicitActive: boolean;
+  explicitExchange: boolean;
   explicitCancelled: boolean;
   explicitSwapped: boolean;
   isHoliday: boolean;
   holiday: HolidayRecord | null;
   isSpecialWorkingDay: boolean;
+  fullDayLeave: boolean;
+  leaveTypeName: string | null;
+  withinEmployment: boolean;
   /** Whether the employee's weekly pattern expects work on this weekday (special day overrides). */
   patternWorkingDay: boolean | null;
   /** Pattern-based weekly off day (null when no weekly pattern is configured). */
   patternWeeklyOff: boolean | null;
+}
+
+/**
+ * Active schedule assignment statuses. `assigned` is used only for a confirmed
+ * shift-exchange assignment awaiting completion (and legacy unprocessed rows);
+ * `worked`/`attempt`/`absent` are recorded outcomes; `completed` is legacy.
+ */
+export const ACTIVE_SCHEDULE_STATUSES: ReadonlySet<string> = new Set([
+  "assigned",
+  "worked",
+  "attempt",
+  "absent",
+  "completed",
+]);
+
+export function isActiveScheduleStatus(status: unknown): boolean {
+  return typeof status === "string" && ACTIVE_SCHEDULE_STATUSES.has(status);
 }
 
 export function timeToMinutes(value: string): number {
@@ -111,6 +138,32 @@ export function shiftSpanMinutes(startTime: string, endTime: string, crossesMidn
   return span > 0 ? span : 0;
 }
 
+export function formatEmploymentTypeLabel(value: string | null | undefined): string {
+  switch (String(value ?? "").toLowerCase()) {
+    case "full_time":
+      return "Full-time";
+    case "part_time":
+      return "Part-time";
+    case "contract":
+      return "Contract";
+    case "intern":
+      return "Intern";
+    case "probation":
+      return "Probation";
+    case "consultant":
+      return "Consultant";
+    default: {
+      const raw = String(value ?? "").trim();
+      if (!raw) return "Full-time";
+      return raw
+        .split(/[_\s-]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+        .join("-");
+    }
+  }
+}
+
 function normalizeWorkingDays(days: unknown): number[] | null {
   if (!Array.isArray(days) || days.length === 0) return null;
   const cleaned = Array.from(
@@ -119,9 +172,34 @@ function normalizeWorkingDays(days: unknown): number[] | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
+function normalizeWeekendDays(days: unknown): number[] {
+  if (!Array.isArray(days) || days.length === 0) return [];
+  const cleaned = Array.from(
+    new Set(days.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)),
+  ).sort((a, b) => a - b);
+  return cleaned.slice(0, 2);
+}
+
+function dateKey(value: unknown): string {
+  return String(value ?? "").slice(0, 10);
+}
+
+/**
+ * Whether an employee's employment range covers the calendar date. Checks both
+ * joining date and termination date (termination date itself is still employed).
+ */
+export function isEmployeeEligibleOnDate(employee: HrmEmployeeRecord, date: string): boolean {
+  const joined = employee.joined_at ? dateKey(employee.joined_at) : null;
+  if (joined && date < joined) return false;
+  const terminated = employee.termination_date ? dateKey(employee.termination_date) : null;
+  if (terminated && date > terminated) return false;
+  return true;
+}
+
 /** Pure resolver shared by the employee service, attendance and payroll. */
 export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): EmployeeWorkConfig {
   const workingDays = normalizeWorkingDays(row.working_days);
+  const weekendDays = normalizeWeekendDays(row.weekend_days);
   const employmentType = row.employment_type || "full_time";
   // Custom timings are only honoured when the employee explicitly enabled them.
   // Disabled rows are treated as if no custom values were stored.
@@ -174,7 +252,7 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
       Number(breakOverridden ? row.schedule_break_minutes : (row.shift_break_minutes ?? 0)) || 0,
     );
     const span = shiftSpanMinutes(startTime, endTime, crossesMidnight);
-    if (span <= 0) return { employeeId, employmentType, workingDays, shift: empty };
+    if (span <= 0) return { employeeId, employmentType, workingDays, weekendDays, shift: empty };
     if (breakMinutes >= span) {
       throw new AppError("Break duration must be shorter than the scheduled shift duration.", 400);
     }
@@ -182,6 +260,7 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
       employeeId,
       employmentType,
       workingDays,
+      weekendDays,
       shift: {
         shiftId: row.assigned_shift_id ?? row.shift_id ?? null,
         shiftName: row.shift_name ?? "Assigned shift",
@@ -209,7 +288,7 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
         : timeToMinutes(customEndRaw as string) <= timeToMinutes(customStartRaw as string);
     const breakMinutes = Math.max(0, Number(row.schedule_break_minutes ?? 0) || 0);
     const span = shiftSpanMinutes(customStartRaw as string, customEndRaw as string, crossesMidnight);
-    if (span <= 0) return { employeeId, employmentType, workingDays, shift: empty };
+    if (span <= 0) return { employeeId, employmentType, workingDays, weekendDays, shift: empty };
     if (breakMinutes >= span) {
       throw new AppError("Break duration must be shorter than the scheduled shift duration.", 400);
     }
@@ -217,6 +296,7 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
       employeeId,
       employmentType,
       workingDays,
+      weekendDays,
       shift: {
         shiftId: null,
         shiftName: "Custom schedule",
@@ -235,7 +315,7 @@ export function buildWorkConfig(row: WorkConfigSourceRow, employeeId = ""): Empl
     };
   }
 
-  return { employeeId, employmentType, workingDays, shift: empty };
+  return { employeeId, employmentType, workingDays, weekendDays, shift: empty };
 }
 
 export function buildWorkConfigFromEmployee(
@@ -247,6 +327,7 @@ export function buildWorkConfigFromEmployee(
       employment_type: employee.employment_type,
       assigned_shift_id: employee.assigned_shift_id,
       working_days: employee.working_days,
+      weekend_days: employee.weekend_days ?? null,
       schedule_start_time: employee.schedule_start_time,
       schedule_end_time: employee.schedule_end_time,
       schedule_break_minutes: employee.schedule_break_minutes,
@@ -279,17 +360,47 @@ function mapExplicitSchedule(
   row: ScheduleWithDetails,
   config: EmployeeWorkConfig,
 ): ResolvedSchedule {
+  const workDate = dateKey(row.work_date);
+  const isExchange = Boolean(row.shift_exchange_request_id);
+  // Snapshot rows (confirmed exchange rows and post-day job rows) store their
+  // own timings/break/crosses so later configuration changes never mutate
+  // historical assignments. Legacy rows (all snapshot columns NULL) continue
+  // to honour the employee's current custom override.
+  const isSnapshot =
+    isExchange || row.break_minutes !== null || row.crosses_midnight !== null;
+
+  if (isSnapshot) {
+    return {
+      scheduleId: row.id,
+      shiftId: row.shift_id,
+      workDate,
+      scheduledStart: row.scheduled_start,
+      scheduledEnd: row.scheduled_end,
+      shiftName: row.shift_name ?? config.shift.shiftName ?? "Custom schedule",
+      breakMinutes: Math.max(
+        0,
+        Number(row.break_minutes ?? row.shift_break_minutes ?? 0) || 0,
+      ),
+      graceLateMinutes: Number(row.grace_late_minutes) || 0,
+      graceEarlyMinutes: Number(row.grace_early_minutes) || 0,
+      status: row.status,
+      source: isExchange ? "exchange" : "explicit",
+      crossesMidnight: Boolean(row.crosses_midnight ?? row.shift_crosses_midnight),
+      employmentType: config.employmentType,
+      shiftExchangeRequestId: row.shift_exchange_request_id,
+    };
+  }
+
   const usesAssignedShift = Boolean(config.shift.shiftId && row.shift_id === config.shift.shiftId);
   const isCustomRow = row.shift_id === null;
   const appliesEmployeeConfig = isCustomRow || usesAssignedShift;
-  const workDate = String(row.work_date).slice(0, 10);
   const breakMinutes =
     appliesEmployeeConfig && config.shift.breakOverridden
       ? config.shift.breakMinutes
-      : Math.max(0, Number(row.break_minutes) || 0);
+      : Math.max(0, Number(row.shift_break_minutes) || 0);
   let crossesMidnight = isCustomRow
     ? config.shift.crossesMidnight
-    : Boolean(row.crosses_midnight);
+    : Boolean(row.shift_crosses_midnight);
   let scheduledStart = row.scheduled_start;
   let scheduledEnd = row.scheduled_end;
   if (
@@ -316,6 +427,8 @@ function mapExplicitSchedule(
     status: row.status,
     source: "explicit",
     crossesMidnight,
+    employmentType: config.employmentType,
+    shiftExchangeRequestId: null,
   };
 }
 
@@ -365,43 +478,9 @@ function buildVirtualSchedule(
     status: "assigned",
     source: "weekly_pattern",
     crossesMidnight: shift.crossesMidnight,
+    employmentType: config.employmentType,
+    shiftExchangeRequestId: null,
   };
-}
-
-/**
- * Resolve the effective schedule for a single employee/date.
- * Priority: explicit roster row (any status) > weekly pattern from employee work config > none.
- */
-export async function resolveScheduleForDate(
-  employee: HrmEmployeeRecord,
-  workDate: string,
-  client?: PoolClient,
-): Promise<ResolvedSchedule | null> {
-  const config = await loadEmployeeWorkConfig(employee, client);
-  const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
-    employee.id,
-    workDate,
-    workDate,
-    client,
-  );
-  if (explicitRows.length > 0) {
-    const active = explicitRows.find((r) => r.status === "assigned" || r.status === "completed");
-    return active ? mapExplicitSchedule(active, config) : null;
-  }
-  if (!config.workingDays) return null;
-
-  const holidays = await HrmWorkforceModel.listHolidaysInRange(workDate, workDate, client);
-  if (holidays.length > 0) return null;
-  const specialDays = await HrmWorkforceModel.listSpecialWorkingDaysInRange(
-    workDate,
-    workDate,
-    client,
-  );
-  const weekday = weekdayOfDate(workDate);
-  const isWorking =
-    config.workingDays.includes(weekday) || specialDays.length > 0;
-  if (!isWorking) return null;
-  return buildVirtualSchedule(config, workDate);
 }
 
 export interface ResolvedCalendar {
@@ -411,16 +490,19 @@ export interface ResolvedCalendar {
 }
 
 /**
- * Build a complete per-day calendar for a date range using explicit roster
- * overrides and the employee's weekly work pattern.
+ * Build a complete per-day expected-attendance calendar for a date range using
+ * dynamic rules: confirmed exchange row > explicit active row > recurring
+ * weekly pattern (with holidays, special working days and approved full-day
+ * leave). Never creates or mutates schedule records.
  */
 export async function resolveScheduleCalendar(
   employee: HrmEmployeeRecord,
   from: string,
   to: string,
   client?: PoolClient,
+  preloadedConfig?: EmployeeWorkConfig,
 ): Promise<ResolvedCalendar> {
-  const config = await loadEmployeeWorkConfig(employee, client);
+  const config = preloadedConfig ?? (await loadEmployeeWorkConfig(employee, client));
   // Sequential queries: callers may pass a shared transaction client.
   const explicitRows = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
     employee.id,
@@ -430,11 +512,33 @@ export async function resolveScheduleCalendar(
   );
   const holidays = await HrmWorkforceModel.listHolidaysInRange(from, to, client);
   const specialDays = await HrmWorkforceModel.listSpecialWorkingDaysInRange(from, to, client);
-  const holidayByDate = new Map(holidays.map((h) => [String(h.holiday_date).slice(0, 10), h]));
-  const specialDates = new Set(specialDays.map((d) => String(d.work_date).slice(0, 10)));
+  const leaves = await HrmWorkforceModel.listApprovedLeavesForEmployeeInRange(
+    employee.id,
+    from,
+    to,
+    client,
+  );
+  const holidayByDate = new Map(
+    holidays.map((h) => [dateKey(h.holiday_date), h]),
+  );
+  const specialDates = new Set(specialDays.map((d) => dateKey(d.work_date)));
+  const fullDayLeaveByDate = new Map<string, string>();
+  for (const leave of leaves) {
+    if (leave.is_partial_day) continue;
+    const start = dateKey(leave.start_date);
+    const end = dateKey(leave.end_date);
+    const clippedStart = start < from ? from : start;
+    const clippedEnd = end > to ? to : end;
+    if (clippedStart > clippedEnd) continue;
+    for (const date of eachDate(clippedStart, clippedEnd)) {
+      if (!fullDayLeaveByDate.has(date)) {
+        fullDayLeaveByDate.set(date, leave.leave_type_name ?? "Approved leave");
+      }
+    }
+  }
   const rowsByDate = new Map<string, ScheduleWithDetails[]>();
   for (const row of explicitRows) {
-    const key = String(row.work_date).slice(0, 10);
+    const key = dateKey(row.work_date);
     const list = rowsByDate.get(key) ?? [];
     list.push(row);
     rowsByDate.set(key, list);
@@ -446,40 +550,50 @@ export async function resolveScheduleCalendar(
     const holiday = holidayByDate.get(date) ?? null;
     const isSpecialWorkingDay = specialDates.has(date);
     const weekday = weekdayOfDate(date);
+    const isConfiguredWeekend = config.weekendDays.includes(weekday);
     const patternWorkingDay = config.workingDays
-      ? config.workingDays.includes(weekday) || isSpecialWorkingDay
-      : null;
+      ? (config.workingDays.includes(weekday) && !isConfiguredWeekend) || isSpecialWorkingDay
+      : isConfiguredWeekend && !isSpecialWorkingDay
+        ? false
+        : null;
     const patternWeeklyOff = config.workingDays
-      ? !config.workingDays.includes(weekday) && !isSpecialWorkingDay
+      ? (!config.workingDays.includes(weekday) || isConfiguredWeekend) && !isSpecialWorkingDay
       : null;
+    const leaveTypeName = fullDayLeaveByDate.get(date) ?? null;
 
     let resolved: ResolvedSchedule | null = null;
     let explicitStatus: ResolvedCalendarDay["explicitStatus"] = null;
     let explicitActive = false;
+    let explicitExchange = false;
     let explicitCancelled = false;
     let explicitSwapped = false;
 
-    if (rows.length > 0) {
-      const active = rows.find((r) => r.status === "assigned" || r.status === "completed");
-      if (active) {
-        resolved = mapExplicitSchedule(active, config);
-        explicitStatus = active.status;
-        explicitActive = true;
-      } else {
-        const cancelled = rows.find((r) => r.status === "cancelled");
-        const swapped = rows.find((r) => r.status === "swapped");
-        if (cancelled) {
-          explicitStatus = "cancelled";
-          explicitCancelled = true;
-        }
-        if (swapped) {
-          explicitStatus = swapped.status;
-          explicitSwapped = true;
-        }
-        if (cancelled && swapped) {
-          explicitStatus = "cancelled";
-          explicitCancelled = true;
-        }
+    const exchangeRow = rows.find(
+      (r) => Boolean(r.shift_exchange_request_id) && isActiveScheduleStatus(r.status),
+    );
+    const activeRow = exchangeRow ?? rows.find(
+      (r) => !r.shift_exchange_request_id && isActiveScheduleStatus(r.status),
+    );
+
+    if (activeRow) {
+      resolved = mapExplicitSchedule(activeRow, config);
+      explicitStatus = activeRow.status;
+      explicitActive = true;
+      explicitExchange = Boolean(activeRow.shift_exchange_request_id);
+    } else if (rows.length > 0) {
+      const cancelled = rows.find((r) => r.status === "cancelled");
+      const swapped = rows.find((r) => r.status === "swapped");
+      if (cancelled) {
+        explicitStatus = "cancelled";
+        explicitCancelled = true;
+      }
+      if (swapped) {
+        explicitStatus = swapped.status;
+        explicitSwapped = true;
+      }
+      if (cancelled && swapped) {
+        explicitStatus = "cancelled";
+        explicitCancelled = true;
       }
     } else if (config.workingDays && patternWorkingDay && !holiday) {
       resolved = buildVirtualSchedule(config, date);
@@ -490,17 +604,78 @@ export async function resolveScheduleCalendar(
       resolved,
       explicitStatus,
       explicitActive,
+      explicitExchange,
       explicitCancelled,
       explicitSwapped,
       isHoliday: Boolean(holiday),
       holiday,
       isSpecialWorkingDay,
+      fullDayLeave: Boolean(leaveTypeName),
+      leaveTypeName,
+      withinEmployment: isEmployeeEligibleOnDate(employee, date),
       patternWorkingDay,
       patternWeeklyOff,
     });
   }
 
   return { config, days, byDate: new Map(days.map((d) => [d.date, d])) };
+}
+
+/**
+ * Expected work assignment for a calendar day. Confirmed exchanges always
+ * remain active assignments; non-exchange expectations are removed by
+ * employment range, full-day approved leave and holidays.
+ */
+export function getExpectedScheduleFromCalendarDay(
+  day: ResolvedCalendarDay | null | undefined,
+): ResolvedSchedule | null {
+  if (!day) return null;
+  if (!day.withinEmployment) return null;
+  if (!day.resolved) return null;
+  if (day.explicitExchange) return day.resolved;
+  if (day.fullDayLeave) return null;
+  if (day.isHoliday) return null;
+  return day.resolved;
+}
+
+/**
+ * Resolve the effective schedule for a single employee/date using the dynamic
+ * calendar. Never creates a schedule row.
+ */
+export async function resolveScheduleForDate(
+  employee: HrmEmployeeRecord,
+  workDate: string,
+  client?: PoolClient,
+): Promise<ResolvedSchedule | null> {
+  const calendar = await resolveScheduleCalendar(employee, workDate, workDate, client);
+  return calendar.byDate.get(workDate)?.resolved ?? null;
+}
+
+/**
+ * Resolve the expected work assignment for an employee/date after applying
+ * employment range, approved full-day leave and holidays. Never materialises
+ * a schedule record.
+ */
+export async function resolveExpectedScheduleForDate(
+  employee: HrmEmployeeRecord,
+  workDate: string,
+  client?: PoolClient,
+): Promise<ResolvedSchedule | null> {
+  const calendar = await resolveScheduleCalendar(employee, workDate, workDate, client);
+  return getExpectedScheduleFromCalendarDay(calendar.byDate.get(workDate));
+}
+
+/** Half-open timestamp overlap check for two schedule windows. */
+export function scheduleWindowsOverlap(
+  a: { scheduledStart: string; scheduledEnd: string },
+  b: { scheduledStart: string; scheduledEnd: string },
+): boolean {
+  const aStart = new Date(a.scheduledStart).getTime();
+  const aEnd = new Date(a.scheduledEnd).getTime();
+  const bStart = new Date(b.scheduledStart).getTime();
+  const bEnd = new Date(b.scheduledEnd).getTime();
+  if (![aStart, aEnd, bStart, bEnd].every(Number.isFinite)) return false;
+  return aStart < bEnd && bStart < aEnd;
 }
 
 /**
@@ -518,9 +693,11 @@ export async function listEmployeeWorkingDates(
 ): Promise<Array<{ date: string; schedule: ResolvedSchedule | null }>> {
   const calendar = await resolveScheduleCalendar(employee, start, end, client);
   const fallbackOff = new Set(fallbackWeeklyOffDays);
+  const weekendOff = new Set(calendar.config.weekendDays);
   const out: Array<{ date: string; schedule: ResolvedSchedule | null }> = [];
   for (const day of calendar.days) {
     if (day.isHoliday) continue;
+    if (weekendOff.has(weekdayOfDate(day.date)) && !day.isSpecialWorkingDay) continue;
     if (calendar.config.workingDays) {
       if (day.resolved) out.push({ date: day.date, schedule: day.resolved });
       continue;
@@ -529,51 +706,4 @@ export async function listEmployeeWorkingDates(
     if (!isOff) out.push({ date: day.date, schedule: day.resolved });
   }
   return out;
-}
-
-/**
- * Materialise a concrete `employee_schedules` row for one date when a real
- * event (clock-in or shift exchange) needs a stable schedule reference.
- * Weekly-pattern schedules stay virtual until such an event occurs.
- */
-export async function materializeResolvedScheduleForDate(
-  client: PoolClient,
-  employee: HrmEmployeeRecord,
-  workDate: string,
-  createdBy: string | null = null,
-): Promise<ScheduleWithDetails | null> {
-  const existing = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
-    employee.id,
-    workDate,
-    workDate,
-    client,
-  );
-  const active = existing.find((r) => r.status === "assigned" || r.status === "completed");
-  if (active) return active;
-
-  const resolved = await resolveScheduleForDate(employee, workDate, client);
-  if (!resolved) return null;
-  if (resolved.scheduleId) {
-    return (await HrmWorkforceModel.findScheduleById(resolved.scheduleId, client)) ?? null;
-  }
-  if (!resolved.shiftId && resolved.source !== "weekly_pattern") return null;
-
-  const inserted = await HrmWorkforceModel.insertSchedule(client, {
-    employeeId: employee.id,
-    shiftId: resolved.shiftId,
-    workDate,
-    scheduledStart: resolved.scheduledStart,
-    scheduledEnd: resolved.scheduledEnd,
-    createdBy,
-  });
-  if (inserted) {
-    return HrmWorkforceModel.findScheduleById(inserted.id, client);
-  }
-  const raced = await HrmWorkforceModel.listEmployeeScheduleRowsInRange(
-    employee.id,
-    workDate,
-    workDate,
-    client,
-  );
-  return raced.find((r) => r.status === "assigned" || r.status === "completed") ?? null;
 }

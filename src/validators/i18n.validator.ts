@@ -2,10 +2,32 @@ import { z } from "zod";
 
 export const localizedStringSchema = z
   .record(z.string().trim().min(1).max(10), z.string().trim())
+  .transform((obj) => {
+    // Normalize language codes (case-insensitive) so payloads never create
+    // duplicate keys such as "en" and "EN".
+    const normalized: Record<string, string> = {};
+    for (const [key, value] of Object.entries(obj)) {
+      const code = key.trim().toLowerCase();
+      if (!code) continue;
+      normalized[code] = value;
+    }
+    return normalized;
+  })
   .refine(
     (obj) => Object.values(obj).some((v) => v.length > 0),
     { message: "At least one language value is required" },
   );
+
+/** Transform language-keyed payloads to lowercase keys without requiring content. */
+export function normalizeLocalizedMap(obj: Record<string, string>): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    const code = key.trim().toLowerCase();
+    if (!code) continue;
+    normalized[code] = value;
+  }
+  return normalized;
+}
 
 export const numericIdSchema = z.object({
   id: z.coerce.number().int().positive("Invalid numeric ID"),

@@ -423,9 +423,13 @@ export const ProductModel = {
       fields.push(`slug = LOWER($${idx++})`);
       values.push(input.slug);
     }
-    if (input.name !== undefined) pushJson("name", input.name);
-    if (input.title !== undefined) pushJson("title", input.title);
-    if (input.description !== undefined) pushJson("description", input.description);
+    const pushJsonMerge = (col: string, val: unknown) => {
+      fields.push(`${col} = products.${col} || $${idx++}::jsonb`);
+      values.push(JSON.stringify(val ?? {}));
+    };
+    if (input.name !== undefined) pushJsonMerge("name", input.name);
+    if (input.title !== undefined) pushJsonMerge("title", input.title);
+    if (input.description !== undefined) pushJsonMerge("description", input.description);
     if (input.detailedInfo !== undefined) pushJson("detailed_info", input.detailedInfo);
     if (input.thumbnailUrl !== undefined) pushPlain("thumbnail_url", input.thumbnailUrl);
     if (input.thumbnailId !== undefined) pushPlain("thumbnail_id", input.thumbnailId);

@@ -16,6 +16,15 @@ export interface ShiftRecord {
   updated_at: string;
 }
 
+export type ScheduleStatus =
+  | "assigned"
+  | "worked"
+  | "attempt"
+  | "absent"
+  | "completed"
+  | "cancelled"
+  | "swapped";
+
 export interface ScheduleRecord {
   id: string;
   employee_id: string;
@@ -23,8 +32,12 @@ export interface ScheduleRecord {
   work_date: string;
   scheduled_start: string;
   scheduled_end: string;
-  status: "assigned" | "cancelled" | "swapped" | "completed";
+  status: ScheduleStatus;
   source_schedule_id: string | null;
+  shift_exchange_request_id: string | null;
+  /** Stored break/crosses snapshot (nullable on legacy rows). */
+  break_minutes: number | null;
+  crosses_midnight: boolean | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
@@ -34,13 +47,28 @@ export interface ScheduleWithDetails extends ScheduleRecord {
   employee_name: string;
   employee_code: string | null;
   employee_user_id: string;
+  employee_employment_type: string | null;
   shift_name: string;
   shift_start_time: string | null;
   shift_end_time: string | null;
-  crosses_midnight: boolean;
-  break_minutes: number;
+  shift_crosses_midnight: boolean;
+  shift_break_minutes: number;
   grace_late_minutes: number;
   grace_early_minutes: number;
+}
+
+export interface DailyScheduleRunRecord {
+  work_date: string;
+  status: "processing" | "completed" | "failed";
+  attempts: number;
+  employees_processed: number;
+  records_created: number;
+  records_updated: number;
+  attendance_linked: number;
+  last_error: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
 }
 
 export interface AttendanceRecord {
@@ -129,6 +157,7 @@ export interface LeaveRequestWithDetails extends LeaveRequestRecord {
   employee_code: string | null;
   employee_user_id: string;
   employee_email: string;
+  employee_department: string | null;
   leave_type_name: string;
   leave_type_code: string;
   is_paid: boolean;
@@ -139,9 +168,24 @@ export interface LeaveRequestWithDetails extends LeaveRequestRecord {
 export interface ShiftExchangeRecord {
   id: string;
   requester_employee_id: string;
-  requester_schedule_id: string;
+  requester_schedule_id: string | null;
   target_employee_id: string;
-  target_schedule_id: string;
+  target_schedule_id: string | null;
+  work_date: string | null;
+  requester_shift_id: string | null;
+  target_shift_id: string | null;
+  requester_shift_name: string | null;
+  target_shift_name: string | null;
+  requester_employment_type: string | null;
+  target_employment_type: string | null;
+  requester_scheduled_start: string | null;
+  requester_scheduled_end: string | null;
+  target_scheduled_start: string | null;
+  target_scheduled_end: string | null;
+  requester_break_minutes: number;
+  target_break_minutes: number;
+  requester_crosses_midnight: boolean;
+  target_crosses_midnight: boolean;
   status: "pending_target" | "pending_approval" | "approved" | "rejected" | "cancelled" | "expired";
   requester_note: string | null;
   target_note: string | null;
@@ -161,10 +205,17 @@ export interface ShiftExchangeWithDetails extends ShiftExchangeRecord {
   target_code: string | null;
   target_user_id: string;
   target_email: string;
+  work_date: string;
   requester_work_date: string;
   target_work_date: string;
   requester_shift_name: string;
   target_shift_name: string;
+  requester_scheduled_start: string;
+  requester_scheduled_end: string;
+  target_scheduled_start: string;
+  target_scheduled_end: string;
+  requester_employment_type: string;
+  target_employment_type: string;
 }
 
 export interface ShiftExchangeTokenRecord {
@@ -183,6 +234,41 @@ export interface ShiftExchangeTokenRecord {
 export interface ShiftExchangeTokenWithRequest extends ShiftExchangeTokenRecord {
   request_status: ShiftExchangeRecord["status"];
 }
+
+const SHIFT_EXCHANGE_SELECT = `
+  SELECT ser.*,
+         ru.full_name AS requester_name, re.employee_code AS requester_code, re.user_id AS requester_user_id,
+         tu.full_name AS target_name, te.employee_code AS target_code, te.user_id AS target_user_id,
+         tu.email AS target_email,
+         COALESCE(ser.work_date, rs.work_date, ts.work_date)::text AS work_date,
+         COALESCE(ser.work_date, rs.work_date)::text AS requester_work_date,
+         COALESCE(ser.work_date, ts.work_date)::text AS target_work_date,
+         COALESCE(ser.requester_shift_name, rsh.name, 'Custom schedule') AS requester_shift_name,
+         COALESCE(ser.target_shift_name, tsh.name, 'Custom schedule') AS target_shift_name,
+         COALESCE(ser.requester_scheduled_start, rs.scheduled_start) AS requester_scheduled_start,
+         COALESCE(ser.requester_scheduled_end, rs.scheduled_end) AS requester_scheduled_end,
+         COALESCE(ser.target_scheduled_start, ts.scheduled_start) AS target_scheduled_start,
+         COALESCE(ser.target_scheduled_end, ts.scheduled_end) AS target_scheduled_end,
+         COALESCE(ser.requester_employment_type, re.employment_type, 'full_time') AS requester_employment_type,
+         COALESCE(ser.target_employment_type, te.employment_type, 'full_time') AS target_employment_type,
+         CASE WHEN ser.work_date IS NOT NULL THEN ser.requester_break_minutes
+              ELSE COALESCE(rsh.break_minutes, 0) END AS requester_break_minutes,
+         CASE WHEN ser.work_date IS NOT NULL THEN ser.target_break_minutes
+              ELSE COALESCE(tsh.break_minutes, 0) END AS target_break_minutes,
+         CASE WHEN ser.work_date IS NOT NULL THEN ser.requester_crosses_midnight
+              ELSE COALESCE(rsh.crosses_midnight, FALSE) END AS requester_crosses_midnight,
+         CASE WHEN ser.work_date IS NOT NULL THEN ser.target_crosses_midnight
+              ELSE COALESCE(tsh.crosses_midnight, FALSE) END AS target_crosses_midnight
+  FROM shift_exchange_requests ser
+  JOIN employees re ON re.id = ser.requester_employee_id
+  JOIN users ru ON ru.id = re.user_id
+  JOIN employees te ON te.id = ser.target_employee_id
+  JOIN users tu ON tu.id = te.user_id
+  LEFT JOIN employee_schedules rs ON rs.id = ser.requester_schedule_id
+  LEFT JOIN employee_schedules ts ON ts.id = ser.target_schedule_id
+  LEFT JOIN shifts rsh ON rsh.id = COALESCE(ser.requester_shift_id, rs.shift_id)
+  LEFT JOIN shifts tsh ON tsh.id = COALESCE(ser.target_shift_id, ts.shift_id)
+`;
 
 export const HrmWorkforceModel = {
   /* ------------------------------ Shifts ------------------------------ */
@@ -287,6 +373,8 @@ export const HrmWorkforceModel = {
     to?: string;
     employeeId?: string;
     status?: string;
+    recordedOnly?: boolean;
+    today?: string;
     page: number;
     limit: number;
   }): Promise<{ schedules: ScheduleWithDetails[]; total: number }> {
@@ -304,6 +392,8 @@ export const HrmWorkforceModel = {
     from?: string;
     to?: string;
     employeeId?: string;
+    recordedOnly?: boolean;
+    today?: string;
   }): Promise<ScheduleWithDetails[]> {
     const conditions: string[] = [];
     const values: unknown[] = [];
@@ -320,13 +410,22 @@ export const HrmWorkforceModel = {
       conditions.push(`s.employee_id = $${idx++}`);
       values.push(filters.employeeId);
     }
+    if (filters.recordedOnly) {
+      // Recorded schedule view: completed past dates and confirmed exchange
+      // assignments only. Pre-generated future/today rows are never shown.
+      conditions.push(
+        `(s.work_date < $${idx++}::date OR s.shift_exchange_request_id IS NOT NULL)`,
+      );
+      values.push(filters.today ?? new Date().toISOString().slice(0, 10));
+    }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const { rows } = await query<ScheduleWithDetails>(
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+              e.employment_type AS employee_employment_type,
               COALESCE(sh.name, 'Custom schedule') AS shift_name,
               sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
-              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.crosses_midnight, FALSE) AS shift_crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS shift_break_minutes,
               COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
               COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
@@ -344,10 +443,11 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<ScheduleWithDetails>(
       client,
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+              e.employment_type AS employee_employment_type,
               COALESCE(sh.name, 'Custom schedule') AS shift_name,
               sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
-              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.crosses_midnight, FALSE) AS shift_crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS shift_break_minutes,
               COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
               COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
@@ -368,16 +468,21 @@ export const HrmWorkforceModel = {
       workDate: string;
       scheduledStart: string;
       scheduledEnd: string;
+      status?: ScheduleStatus;
       createdBy: string | null;
       sourceScheduleId?: string | null;
+      shiftExchangeRequestId?: string | null;
+      breakMinutes?: number | null;
+      crossesMidnight?: boolean | null;
     },
   ): Promise<ScheduleRecord | null> {
     const { rows } = await client.query<ScheduleRecord>(
       `INSERT INTO employee_schedules
          (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status,
-          source_schedule_id, created_by)
-       VALUES ($1,$2,$3,$4,$5,'assigned',$6,$7)
-       ON CONFLICT (employee_id, work_date) WHERE status = 'assigned' DO NOTHING
+          source_schedule_id, shift_exchange_request_id, break_minutes, crosses_midnight,
+          created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT DO NOTHING
        RETURNING *`,
       [
         input.employeeId,
@@ -385,7 +490,11 @@ export const HrmWorkforceModel = {
         input.workDate,
         input.scheduledStart,
         input.scheduledEnd,
+        input.status ?? "assigned",
         input.sourceScheduleId ?? null,
+        input.shiftExchangeRequestId ?? null,
+        input.breakMinutes ?? null,
+        input.crossesMidnight ?? null,
         input.createdBy,
       ],
     );
@@ -406,7 +515,7 @@ export const HrmWorkforceModel = {
       `UPDATE employee_schedules SET
          shift_id = $2, work_date = $3::date, scheduled_start = $4, scheduled_end = $5,
          updated_at = NOW()
-       WHERE id = $1 AND status = 'assigned'
+       WHERE id = $1 AND status = 'assigned' AND shift_exchange_request_id IS NULL
        RETURNING *`,
       [id, input.shiftId, input.workDate, input.scheduledStart, input.scheduledEnd],
     );
@@ -416,10 +525,60 @@ export const HrmWorkforceModel = {
   async cancelSchedule(client: PoolClient, id: string): Promise<ScheduleRecord | null> {
     const { rows } = await client.query<ScheduleRecord>(
       `UPDATE employee_schedules SET status = 'cancelled', updated_at = NOW()
-       WHERE id = $1 AND status = 'assigned' RETURNING *`,
+       WHERE id = $1 AND status = 'assigned' AND shift_exchange_request_id IS NULL RETURNING *`,
       [id],
     );
     return rows[0] ?? null;
+  },
+
+  async updateScheduleStatus(
+    client: PoolClient,
+    id: string,
+    status: ScheduleStatus,
+  ): Promise<ScheduleRecord | null> {
+    const { rows } = await client.query<ScheduleRecord>(
+      `UPDATE employee_schedules SET status = $2, updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [id, status],
+    );
+    return rows[0] ?? null;
+  },
+
+  /**
+   * Active record for an employee/date. Confirmed-exchange rows take priority
+   * over legacy rows. Does not create anything.
+   */
+  async findActiveScheduleRowForEmployeeDate(
+    employeeId: string,
+    workDate: string,
+    client?: PoolClient,
+  ): Promise<ScheduleRecord | null> {
+    const { rows } = await runQuery<ScheduleRecord>(
+      client,
+      `SELECT * FROM employee_schedules
+       WHERE employee_id = $1 AND work_date = $2::date
+         AND status IN ('assigned','worked','attempt','absent','completed')
+       ORDER BY (shift_exchange_request_id IS NOT NULL) DESC, created_at DESC
+       LIMIT 1`,
+      [employeeId, workDate],
+    );
+    return rows[0] ?? null;
+  },
+
+  /** Mark legacy pre-generated `assigned` rows on a date as swapped. */
+  async markLegacyAssignedSwappedForDate(
+    client: PoolClient,
+    employeeIds: string[],
+    workDate: string,
+  ): Promise<ScheduleRecord[]> {
+    const { rows } = await client.query<ScheduleRecord>(
+      `UPDATE employee_schedules SET status = 'swapped', updated_at = NOW()
+       WHERE employee_id = ANY($1::uuid[]) AND work_date = $2::date
+         AND shift_exchange_request_id IS NULL AND status = 'assigned'
+       RETURNING *`,
+      [employeeIds, workDate],
+    );
+    return rows;
   },
 
   async listEmployeeSchedulesInRange(
@@ -431,10 +590,11 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<ScheduleWithDetails>(
       client,
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+              e.employment_type AS employee_employment_type,
               COALESCE(sh.name, 'Custom schedule') AS shift_name,
               sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
-              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.crosses_midnight, FALSE) AS shift_crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS shift_break_minutes,
               COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
               COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
@@ -442,7 +602,7 @@ export const HrmWorkforceModel = {
        JOIN users u ON u.id = e.user_id
        LEFT JOIN shifts sh ON sh.id = s.shift_id
        WHERE s.employee_id = $1 AND s.work_date >= $2::date AND s.work_date <= $3::date
-         AND s.status IN ('assigned','completed')
+         AND s.status IN ('assigned','worked','attempt','absent','completed')
        ORDER BY s.work_date ASC`,
       [employeeId, from, to],
     );
@@ -462,10 +622,11 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<ScheduleWithDetails>(
       client,
       `SELECT s.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+              e.employment_type AS employee_employment_type,
               COALESCE(sh.name, 'Custom schedule') AS shift_name,
               sh.start_time AS shift_start_time, sh.end_time AS shift_end_time,
-              COALESCE(sh.crosses_midnight, FALSE) AS crosses_midnight,
-              COALESCE(sh.break_minutes, 0) AS break_minutes,
+              COALESCE(sh.crosses_midnight, FALSE) AS shift_crosses_midnight,
+              COALESCE(sh.break_minutes, 0) AS shift_break_minutes,
               COALESCE(sh.grace_late_minutes, 0) AS grace_late_minutes,
               COALESCE(sh.grace_early_minutes, 0) AS grace_early_minutes
        FROM employee_schedules s
@@ -481,7 +642,8 @@ export const HrmWorkforceModel = {
 
   /**
    * Lightweight schedule calendar for payroll: returns every scheduled,
-   * completed, cancelled or swapped-away row in the range with its status.
+   * worked, attempt, absent, completed, cancelled or swapped-away row in the
+   * range with its status.
    */
   async listScheduleCalendar(
     employeeId: string,
@@ -495,11 +657,154 @@ export const HrmWorkforceModel = {
        FROM employee_schedules
        WHERE employee_id = $1
          AND work_date >= $2::date AND work_date <= $3::date
-         AND status IN ('assigned','completed','swapped','cancelled')
+         AND status IN ('assigned','worked','attempt','absent','completed','swapped','cancelled')
        ORDER BY work_date ASC`,
       [employeeId, from, to],
     );
     return rows;
+  },
+
+  /* ---------------------- Daily schedule run tracking ------------------- */
+  async listDailyScheduleRuns(client?: PoolClient): Promise<DailyScheduleRunRecord[]> {
+    const { rows } = await runQuery<DailyScheduleRunRecord>(
+      client,
+      `SELECT * FROM hrm_daily_schedule_runs ORDER BY work_date ASC`,
+    );
+    return rows;
+  },
+
+  async claimDailyScheduleRun(workDate: string): Promise<DailyScheduleRunRecord> {
+    const { rows } = await query<DailyScheduleRunRecord>(
+      `INSERT INTO hrm_daily_schedule_runs (work_date, status, attempts, started_at, updated_at)
+       VALUES ($1::date, 'processing', 1, NOW(), NOW())
+       ON CONFLICT (work_date) DO UPDATE SET
+         status = 'processing',
+         attempts = hrm_daily_schedule_runs.attempts + 1,
+         started_at = NOW(),
+         completed_at = NULL,
+         last_error = NULL,
+         updated_at = NOW()
+       RETURNING *`,
+      [workDate],
+    );
+    return rows[0];
+  },
+
+  async finishDailyScheduleRun(
+    workDate: string,
+    input: {
+      status: "processing" | "completed" | "failed";
+      employeesProcessed: number;
+      recordsCreated: number;
+      recordsUpdated: number;
+      attendanceLinked: number;
+      lastError?: string | null;
+    },
+  ): Promise<DailyScheduleRunRecord | null> {
+    const { rows } = await query<DailyScheduleRunRecord>(
+      `UPDATE hrm_daily_schedule_runs SET
+         status = $2::varchar,
+         employees_processed = $3,
+         records_created = $4,
+         records_updated = $5,
+         attendance_linked = $6,
+         last_error = $7,
+         completed_at = CASE WHEN $2::varchar = 'completed' THEN NOW() ELSE NULL END,
+         updated_at = NOW()
+       WHERE work_date = $1::date
+       RETURNING *`,
+      [
+        workDate,
+        input.status,
+        input.employeesProcessed,
+        input.recordsCreated,
+        input.recordsUpdated,
+        input.attendanceLinked,
+        input.lastError ?? null,
+      ],
+    );
+    return rows[0] ?? null;
+  },
+
+  /** Dates on which an employee already has an open/confirmed exchange. */
+  async listExchangeBusyDates(
+    employeeId: string,
+    from: string,
+    to: string,
+    client?: PoolClient,
+  ): Promise<Array<{ work_date: string; kind: "pending" | "confirmed" }>> {
+    const { rows } = await runQuery<{ work_date: string; kind: "pending" | "confirmed" }>(
+      client,
+      `SELECT work_date::text AS work_date, 'pending'::text AS kind
+       FROM shift_exchange_requests
+       WHERE work_date IS NOT NULL
+         AND work_date >= $2::date AND work_date <= $3::date
+         AND status IN ('pending_target','pending_approval')
+         AND (requester_employee_id = $1 OR target_employee_id = $1)
+       UNION
+       SELECT work_date::text AS work_date, 'confirmed'::text AS kind
+       FROM employee_schedules
+       WHERE employee_id = $1
+         AND work_date >= $2::date AND work_date <= $3::date
+         AND shift_exchange_request_id IS NOT NULL
+         AND status IN ('assigned','worked','attempt','absent')`,
+      [employeeId, from, to],
+    );
+    return rows;
+  },
+
+  /** Employee ids that already have an open/confirmed exchange on a date. */
+  async listEmployeeIdsBusyOnExchangeDate(
+    workDate: string,
+    client?: PoolClient,
+  ): Promise<string[]> {
+    const { rows } = await runQuery<{ employee_id: string }>(
+      client,
+      `SELECT requester_employee_id AS employee_id
+       FROM shift_exchange_requests
+       WHERE work_date = $1::date AND status IN ('pending_target','pending_approval')
+       UNION
+       SELECT target_employee_id AS employee_id
+       FROM shift_exchange_requests
+       WHERE work_date = $1::date AND status IN ('pending_target','pending_approval')
+       UNION
+       SELECT employee_id
+       FROM employee_schedules
+       WHERE work_date = $1::date
+         AND shift_exchange_request_id IS NOT NULL
+         AND status IN ('assigned','worked','attempt','absent')`,
+      [workDate],
+    );
+    return rows.map((row) => row.employee_id);
+  },
+
+  /**
+   * Whether any employee has a conflicting open/confirmed exchange on a date.
+   * Used at approval time to revalidate that nothing else claimed the date.
+   */
+  async hasExchangeConflictForDate(
+    workDate: string,
+    employeeIds: string[],
+    excludeRequestId: string,
+    client?: PoolClient,
+  ): Promise<boolean> {
+    const { rowCount } = await runQuery(
+      client,
+      `SELECT 1 FROM shift_exchange_requests
+       WHERE work_date = $1::date
+         AND id <> $2
+         AND status IN ('pending_target','pending_approval')
+         AND (requester_employee_id = ANY($3::uuid[]) OR target_employee_id = ANY($3::uuid[]))
+       UNION ALL
+       SELECT 1 FROM employee_schedules
+       WHERE work_date = $1::date
+         AND employee_id = ANY($3::uuid[])
+         AND shift_exchange_request_id IS NOT NULL
+         AND status IN ('assigned','worked','attempt','absent')
+       LIMIT 1`,
+      [workDate, excludeRequestId, employeeIds],
+    );
+    return Boolean(rowCount);
   },
 
   /* ---------------------------- Attendance ---------------------------- */
@@ -774,6 +1079,31 @@ export const HrmWorkforceModel = {
   async deleteAttendance(client: PoolClient, id: string): Promise<boolean> {
     const res = await client.query("DELETE FROM attendance_records WHERE id = $1", [id]);
     return (res.rowCount ?? 0) > 0;
+  },
+
+  /** Associate an existing attendance record with a schedule record. */
+  async linkAttendanceToSchedule(
+    client: PoolClient,
+    attendanceId: string,
+    scheduleId: string,
+  ): Promise<boolean> {
+    const res = await client.query<AttendanceRecord>(
+      `UPDATE attendance_records SET schedule_id = $2, updated_at = NOW()
+       WHERE id = $1 AND (schedule_id IS NULL OR schedule_id <> $2)
+       RETURNING *`,
+      [attendanceId, scheduleId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  },
+
+  /** Detach any attendance row from an invalidated legacy schedule row. */
+  async unlinkAttendanceFromSchedule(client: PoolClient, scheduleId: string): Promise<number> {
+    const res = await client.query(
+      `UPDATE attendance_records SET schedule_id = NULL, updated_at = NOW()
+       WHERE schedule_id = $1`,
+      [scheduleId],
+    );
+    return res.rowCount ?? 0;
   },
 
   /* ----------------------------- Holidays ----------------------------- */
@@ -1063,6 +1393,8 @@ export const HrmWorkforceModel = {
     status?: string;
     from?: string;
     to?: string;
+    search?: string;
+    department?: string;
     page: number;
     limit: number;
   }): Promise<{ requests: LeaveRequestWithDetails[]; total: number }> {
@@ -1085,15 +1417,32 @@ export const HrmWorkforceModel = {
       conditions.push(`lr.start_date <= $${idx++}::date`);
       values.push(filters.to);
     }
+    if (filters.search?.trim()) {
+      conditions.push(
+        `(u.full_name ILIKE $${idx} OR COALESCE(e.employee_code, '') ILIKE $${idx} OR u.email ILIKE $${idx} OR lr.reason ILIKE $${idx} OR lt.name ILIKE $${idx})`,
+      );
+      values.push(`%${filters.search.trim()}%`);
+      idx += 1;
+    }
+    if (filters.department?.trim()) {
+      conditions.push(`e.department ILIKE $${idx++}`);
+      values.push(`%${filters.department.trim()}%`);
+    }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const offset = (filters.page - 1) * filters.limit;
     const [countRes, listRes] = await Promise.all([
       query<{ count: string }>(
-        `SELECT COUNT(*)::text AS count FROM leave_requests lr ${where}`,
+        `SELECT COUNT(*)::text AS count
+         FROM leave_requests lr
+         JOIN employees e ON e.id = lr.employee_id
+         JOIN users u ON u.id = e.user_id
+         JOIN leave_types lt ON lt.id = lr.leave_type_id
+         ${where}`,
         values,
       ),
       query<LeaveRequestWithDetails>(
         `SELECT lr.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+                e.department AS employee_department,
                 u.email AS employee_email, lt.name AS leave_type_name, lt.code AS leave_type_code,
                 lt.is_paid, lt.annual_quota_days, ru.full_name AS reviewer_name
          FROM leave_requests lr
@@ -1114,6 +1463,7 @@ export const HrmWorkforceModel = {
     const { rows } = await runQuery<LeaveRequestWithDetails>(
       client,
       `SELECT lr.*, u.full_name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
+              e.department AS employee_department,
               u.email AS employee_email, lt.name AS leave_type_name, lt.code AS leave_type_code,
               lt.is_paid, lt.annual_quota_days, ru.full_name AS reviewer_name
        FROM leave_requests lr
@@ -1268,21 +1618,7 @@ export const HrmWorkforceModel = {
         values,
       ),
       query<ShiftExchangeWithDetails>(
-        `SELECT ser.*,
-                ru.full_name AS requester_name, re.employee_code AS requester_code, re.user_id AS requester_user_id,
-                tu.full_name AS target_name, te.employee_code AS target_code, te.user_id AS target_user_id,
-                tu.email AS target_email,
-                rs.work_date AS requester_work_date, ts.work_date AS target_work_date,
-                rsh.name AS requester_shift_name, tsh.name AS target_shift_name
-         FROM shift_exchange_requests ser
-         JOIN employees re ON re.id = ser.requester_employee_id
-         JOIN users ru ON ru.id = re.user_id
-         JOIN employees te ON te.id = ser.target_employee_id
-         JOIN users tu ON tu.id = te.user_id
-         JOIN employee_schedules rs ON rs.id = ser.requester_schedule_id
-         JOIN employee_schedules ts ON ts.id = ser.target_schedule_id
-         JOIN shifts rsh ON rsh.id = rs.shift_id
-         JOIN shifts tsh ON tsh.id = ts.shift_id
+        `${SHIFT_EXCHANGE_SELECT}
          ${where}
          ORDER BY ser.created_at DESC
          LIMIT $${idx++} OFFSET $${idx++}`,
@@ -1295,57 +1631,70 @@ export const HrmWorkforceModel = {
   async findShiftExchangeById(id: string, client?: PoolClient): Promise<ShiftExchangeWithDetails | null> {
     const { rows } = await runQuery<ShiftExchangeWithDetails>(
       client,
-      `SELECT ser.*,
-              ru.full_name AS requester_name, re.employee_code AS requester_code, re.user_id AS requester_user_id,
-              tu.full_name AS target_name, te.employee_code AS target_code, te.user_id AS target_user_id,
-              tu.email AS target_email,
-              rs.work_date AS requester_work_date, ts.work_date AS target_work_date,
-              rsh.name AS requester_shift_name, tsh.name AS target_shift_name
-       FROM shift_exchange_requests ser
-       JOIN employees re ON re.id = ser.requester_employee_id
-       JOIN users ru ON ru.id = re.user_id
-       JOIN employees te ON te.id = ser.target_employee_id
-       JOIN users tu ON tu.id = te.user_id
-       JOIN employee_schedules rs ON rs.id = ser.requester_schedule_id
-       JOIN employee_schedules ts ON ts.id = ser.target_schedule_id
-       JOIN shifts rsh ON rsh.id = rs.shift_id
-       JOIN shifts tsh ON tsh.id = ts.shift_id
+      `${SHIFT_EXCHANGE_SELECT}
        WHERE ser.id = $1 LIMIT 1`,
       [id],
     );
     return rows[0] ?? null;
   },
 
-  async hasOpenShiftExchangeForSchedules(scheduleIds: string[]): Promise<boolean> {
-    const { rowCount } = await query(
-      `SELECT 1 FROM shift_exchange_requests
-       WHERE status IN ('pending_target','pending_approval')
-         AND (requester_schedule_id = ANY($1::uuid[]) OR target_schedule_id = ANY($1::uuid[]))
-       LIMIT 1`,
-      [scheduleIds],
-    );
-    return Boolean(rowCount);
-  },
-
   async createShiftExchange(
     client: PoolClient,
     input: {
       requesterEmployeeId: string;
-      requesterScheduleId: string;
+      requesterScheduleId?: string | null;
       targetEmployeeId: string;
-      targetScheduleId: string;
+      targetScheduleId?: string | null;
+      workDate: string;
+      requesterShiftId: string | null;
+      targetShiftId: string | null;
+      requesterShiftName: string;
+      targetShiftName: string;
+      requesterEmploymentType: string;
+      targetEmploymentType: string;
+      requesterScheduledStart: string;
+      requesterScheduledEnd: string;
+      targetScheduledStart: string;
+      targetScheduledEnd: string;
+      requesterBreakMinutes: number;
+      targetBreakMinutes: number;
+      requesterCrossesMidnight: boolean;
+      targetCrossesMidnight: boolean;
       requesterNote?: string | null;
     },
   ): Promise<ShiftExchangeRecord> {
     const { rows } = await client.query<ShiftExchangeRecord>(
       `INSERT INTO shift_exchange_requests
-         (requester_employee_id, requester_schedule_id, target_employee_id, target_schedule_id, requester_note)
-       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+         (requester_employee_id, requester_schedule_id, target_employee_id, target_schedule_id,
+          work_date, requester_shift_id, target_shift_id, requester_shift_name, target_shift_name,
+          requester_employment_type, target_employment_type,
+          requester_scheduled_start, requester_scheduled_end,
+          target_scheduled_start, target_scheduled_end,
+          requester_break_minutes, target_break_minutes,
+          requester_crosses_midnight, target_crosses_midnight,
+          requester_note)
+       VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+       RETURNING *`,
       [
         input.requesterEmployeeId,
-        input.requesterScheduleId,
+        input.requesterScheduleId ?? null,
         input.targetEmployeeId,
-        input.targetScheduleId,
+        input.targetScheduleId ?? null,
+        input.workDate,
+        input.requesterShiftId,
+        input.targetShiftId,
+        input.requesterShiftName,
+        input.targetShiftName,
+        input.requesterEmploymentType,
+        input.targetEmploymentType,
+        input.requesterScheduledStart,
+        input.requesterScheduledEnd,
+        input.targetScheduledStart,
+        input.targetScheduledEnd,
+        input.requesterBreakMinutes,
+        input.targetBreakMinutes,
+        input.requesterCrossesMidnight,
+        input.targetCrossesMidnight,
         input.requesterNote ?? null,
       ],
     );
@@ -1487,68 +1836,5 @@ export const HrmWorkforceModel = {
 
   async revokeShiftTokenById(client: PoolClient, tokenId: string): Promise<void> {
     await client.query("UPDATE shift_exchange_tokens SET revoked_at = NOW() WHERE id = $1", [tokenId]);
-  },
-
-  /**
-   * Swap two active schedules atomically. Old rows are retained as status='swapped'
-   * and two new scheduled rows are inserted referencing their source schedule.
-   */
-  async swapSchedules(
-    client: PoolClient,
-    input: {
-      requesterScheduleId: string;
-      targetScheduleId: string;
-      actorUserId: string;
-    },
-  ): Promise<{ requesterNew: ScheduleRecord; targetNew: ScheduleRecord }> {
-    const { rows: locked } = await client.query<ScheduleRecord>(
-      `SELECT * FROM employee_schedules
-       WHERE id = ANY($1::uuid[])
-       FOR UPDATE`,
-      [[input.requesterScheduleId, input.targetScheduleId]],
-    );
-    const requesterSchedule = locked.find((s) => s.id === input.requesterScheduleId);
-    const targetSchedule = locked.find((s) => s.id === input.targetScheduleId);
-    if (!requesterSchedule || !targetSchedule) {
-      throw new Error("SCHEDULE_NOT_FOUND");
-    }
-    if (requesterSchedule.status !== "assigned" || targetSchedule.status !== "assigned") {
-      throw new Error("SCHEDULE_NOT_ACTIVE");
-    }
-
-    await client.query(
-      `UPDATE employee_schedules SET status = 'swapped', updated_at = NOW()
-       WHERE id = ANY($1::uuid[])`,
-      [[requesterSchedule.id, targetSchedule.id]],
-    );
-
-    const { rows: inserted } = await client.query<ScheduleRecord>(
-      `INSERT INTO employee_schedules
-         (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status,
-          source_schedule_id, created_by)
-       VALUES
-         ($1, $2, $3, $4, $5, 'assigned', $6, $10),
-         ($7, $8, $9, $11, $12, 'assigned', $13, $10)
-       RETURNING *`,
-      [
-        requesterSchedule.employee_id,
-        targetSchedule.shift_id,
-        targetSchedule.work_date,
-        targetSchedule.scheduled_start,
-        targetSchedule.scheduled_end,
-        targetSchedule.id,
-        targetSchedule.employee_id,
-        requesterSchedule.shift_id,
-        requesterSchedule.work_date,
-        input.actorUserId,
-        requesterSchedule.scheduled_start,
-        requesterSchedule.scheduled_end,
-        requesterSchedule.id,
-      ],
-    );
-    // First inserted row belongs to requester's employee receiving target's shift.
-    const requesterNew = inserted.find((s) => s.employee_id === requesterSchedule.employee_id)!;
-    const targetNew = inserted.find((s) => s.employee_id === targetSchedule.employee_id)!;
-    return { requesterNew, targetNew };
   },
 };

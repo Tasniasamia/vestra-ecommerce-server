@@ -61,6 +61,7 @@ import {
   listSpecialWorkingDaysQuerySchema,
   listDepartmentsQuerySchema,
   listLeaveRequestsQuerySchema,
+  salaryHistoryQuerySchema,
   listPayrollRunsQuerySchema,
   listPayoutsQuerySchema,
   listSchedulesQuerySchema,
@@ -207,8 +208,27 @@ export const HrmController = {
 
   salaryHistory: asyncHandler(async (req: Request, res: Response) => {
     const id = req.params.id as string;
-    const salary_history = await HrmEmployeeService.getSalaryHistory(id);
-    return res.status(200).json({ success: true, data: { salary_history } });
+    const query = salaryHistoryQuerySchema.parse(req.query);
+    if (query.from && query.to && query.from > query.to) {
+      throw new AppError("from date must be on or before to date.", 400);
+    }
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 50;
+    const { revisions, total } = await HrmEmployeeService.getSalaryHistory(id, {
+      from: query.from,
+      to: query.to,
+      changeType: query.change_type,
+      department: query.department,
+      page,
+      limit,
+    });
+    return res.status(200).json({
+      success: true,
+      data: {
+        salary_history: revisions,
+        pagination: paginationMeta(page, limit, total),
+      },
+    });
   }),
 
   addSalaryRevision: asyncHandler(async (req: Request, res: Response) => {
@@ -216,9 +236,10 @@ export const HrmController = {
     const body = req.body as SalaryRevisionInput;
     const actor = getActor(req);
     const detail = await HrmEmployeeService.addSalaryRevision(id, body, actor);
-    return res.status(201).json({
+    const unchanged = Boolean((detail as { unchanged?: boolean }).unchanged);
+    return res.status(unchanged ? 200 : 201).json({
       success: true,
-      message: "Salary revision added successfully.",
+      message: unchanged ? "No changes detected." : "Salary revision added successfully.",
       data: detail,
     });
   }),
@@ -244,8 +265,14 @@ export const HrmController = {
   /* ------------------------------ Departments --------------------------- */
   listDepartments: asyncHandler(async (req: Request, res: Response) => {
     const query = listDepartmentsQuerySchema.parse(req.query);
-    const departments = await HrmDepartmentService.list(query.include_inactive);
-    return res.status(200).json({ success: true, data: { departments } });
+    const { departments, total } = await HrmDepartmentService.listPaginated(query);
+    return res.status(200).json({
+      success: true,
+      data: {
+        departments,
+        pagination: paginationMeta(query.page, query.limit, total),
+      },
+    });
   }),
 
   createDepartment: asyncHandler(async (req: Request, res: Response) => {

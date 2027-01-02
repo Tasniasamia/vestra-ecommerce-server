@@ -36,6 +36,7 @@ import {
   leaveBalanceQuerySchema,
   listAttendanceQuerySchema,
   listDepartmentsQuerySchema,
+  salaryHistoryQuerySchema,
   listEmployeesQuerySchema,
   listHolidaysQuerySchema,
   listSpecialWorkingDaysQuerySchema,
@@ -51,6 +52,8 @@ import {
   replacePermissionsBodySchema,
   salaryRevisionBodySchema,
   selfAttendanceActionBodySchema,
+  shiftExchangeCalendarQuerySchema,
+  shiftExchangeColleaguesQuerySchema,
   shiftExchangeTokenRespondBodySchema,
   tokenParamSchema,
   updateAttendanceBodySchema,
@@ -178,7 +181,7 @@ router.delete(
 router.get(
   "/employees/:id/salary-history",
   requirePermission("hrm_employees", "view"),
-  validateRequest({ params: idParamSchema }),
+  validateRequest({ params: idParamSchema, query: salaryHistoryQuerySchema }),
   HrmController.salaryHistory,
 );
 router.post(
@@ -623,9 +626,19 @@ me.post(
 );
 me.get("/directory", HrmSelfController.listDirectory);
 me.get(
-  "/directory/:id/schedules",
-  validateRequest({ params: idParamSchema }),
-  HrmSelfController.colleagueSchedules,
+  "/shift-exchanges/calendar",
+  validateRequest({ query: shiftExchangeCalendarQuerySchema }),
+  HrmSelfController.shiftExchangeCalendar,
+);
+me.get(
+  "/shift-exchanges/colleagues",
+  validateRequest({ query: shiftExchangeColleaguesQuerySchema }),
+  HrmSelfController.shiftExchangeColleagues,
+);
+me.get(
+  "/shift-exchanges/colleagues/:id",
+  validateRequest({ params: idParamSchema, query: shiftExchangeColleaguesQuerySchema }),
+  HrmSelfController.shiftExchangeColleagueDetail,
 );
 me.get("/shift-exchanges", HrmSelfController.listShiftExchanges);
 me.post(

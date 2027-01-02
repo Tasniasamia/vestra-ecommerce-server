@@ -443,6 +443,77 @@ async function handleStripeSessionFail(
   await markFailedByTransactionId(tranId, status);
 }
 
+export async function getRevenueOverview(yearInput?: string | number) {
+  const rows = await PaymentModel.revenueByMonth();
+  const currencies = await CurrencyModel.list();
+  const byCode = new Map(currencies.map((c) => [c.code.toUpperCase(), c]));
+  const defaultCurrency = currencies.find((c) => c.is_default) ?? currencies[0];
+  const defaultCode = (defaultCurrency?.code ?? "BDT").toUpperCase();
+  const defaultRate = Number(defaultCurrency?.rate_to_bdt) || 1;
+
+  const dhakaNow = new Date(Date.now() + 6 * 60 * 60 * 1000);
+  const currentYear = Number(dhakaNow.toISOString().slice(0, 4));
+  const dataYears = Array.from(
+    new Set(rows.map((r) => Number(r.year)).filter((y) => Number.isInteger(y) && y > 0)),
+  ).sort((a, b) => b - a);
+  const years = dataYears.length > 0 ? dataYears : [currentYear];
+
+  let year = dataYears[0] ?? currentYear;
+  if (yearInput !== undefined && yearInput !== null && String(yearInput).trim() !== "") {
+    const parsed = Number(yearInput);
+    if (!Number.isInteger(parsed) || parsed < 1900 || parsed > 2200) {
+      throw new AppError("Invalid year.", 400);
+    }
+    year = parsed;
+  }
+
+  const labels = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+  ];
+  const months = labels.map((label, index) => ({
+    month: index + 1,
+    label,
+    revenue: 0,
+  }));
+  let total = 0;
+
+  for (const row of rows) {
+    if (Number(row.year) !== year) continue;
+    let amount = Number(row.total || 0);
+    const code = String(row.currency || defaultCode).toUpperCase();
+    if (code !== defaultCode) {
+      const currency = byCode.get(code);
+      if (currency && Number(currency.rate_to_bdt) > 0 && defaultRate > 0) {
+        amount = (amount * Number(currency.rate_to_bdt)) / defaultRate;
+      }
+    }
+    const index = Number(row.month) - 1;
+    if (index >= 0 && index < 12) {
+      months[index].revenue = round2(months[index].revenue + amount);
+      total += amount;
+    }
+  }
+
+  return {
+    years,
+    year,
+    months,
+    total: round2(total),
+    currency: defaultCode,
+  };
+}
+
 export const PaymentService = {
   /** Create (or return) the pending Cash on Delivery payment record for an order. */
   async recordCodPayment(order: OrderRecord): Promise<PaymentRecord> {

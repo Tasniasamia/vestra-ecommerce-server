@@ -32,9 +32,13 @@ async function runHrmAutomationTick(): Promise<void> {
   hrmAutomationRunning = true;
   try {
     const result = await HrmWorkforceService.runAutomationTick();
-    if (result.schedules.records_created > 0 || result.auto_clock_out.auto_clocked_out > 0) {
+    if (
+      result.schedules.records_created > 0 ||
+      result.schedules.records_updated > 0 ||
+      result.auto_clock_out.auto_clocked_out > 0
+    ) {
       console.log(
-        `[HRM automation] schedules created=${result.schedules.records_created}, auto-clocked-out=${result.auto_clock_out.auto_clocked_out}`,
+        `[HRM automation] daily schedule dates=${result.schedules.dates_processed}, created=${result.schedules.records_created}, updated=${result.schedules.records_updated}, auto-clocked-out=${result.auto_clock_out.auto_clocked_out}`,
       );
     }
   } catch (err) {
@@ -78,8 +82,9 @@ async function start() {
     await SalesmanModel.ensureTables();
     app.listen(env.PORT, () => {
       console.log(`VESTRA API running on http://localhost:${env.PORT}/api/v1`);
-      // Server-side HRM automation: materialise only the due schedule record(s)
-      // and auto clock-out open attendance one minute after effective shift end.
+      // Server-side HRM automation: record completed calendar days from
+      // recurring work patterns (post-day job) and auto clock-out open
+      // attendance one minute after the effective shift end.
       void runHrmAutomationTick();
       const timer = setInterval(() => {
         void runHrmAutomationTick();

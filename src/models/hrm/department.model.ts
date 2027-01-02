@@ -24,6 +24,54 @@ export const DepartmentModel = {
     return rows;
   },
 
+  async listPaginated(filters: {
+    search?: string;
+    isActive?: boolean;
+    includeInactive?: boolean;
+    page: number;
+    limit: number;
+    sortBy?: string;
+    sortDir?: "asc" | "desc";
+  }): Promise<{ departments: DepartmentRecord[]; total: number }> {
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+    let idx = 1;
+    if (typeof filters.isActive === "boolean") {
+      conditions.push(`d.is_active = $${idx++}`);
+      values.push(filters.isActive);
+    } else if (!filters.includeInactive) {
+      conditions.push("d.is_active = TRUE");
+    }
+    if (filters.search?.trim()) {
+      conditions.push(`(d.name ILIKE $${idx} OR COALESCE(d.description, '') ILIKE $${idx})`);
+      values.push(`%${filters.search.trim()}%`);
+      idx += 1;
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const sortMap: Record<string, string> = {
+      name: "d.name",
+      created_at: "d.created_at",
+      updated_at: "d.updated_at",
+      employee_count: "employee_count",
+    };
+    const sortCol = sortMap[filters.sortBy ?? "name"] ?? "d.name";
+    const dir = filters.sortDir === "desc" ? "DESC" : "ASC";
+    const offset = (filters.page - 1) * filters.limit;
+    const [countRes, listRes] = await Promise.all([
+      query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM departments d ${where}`, values),
+      query<DepartmentRecord>(
+        `SELECT d.*,
+                (SELECT COUNT(*)::int FROM employees e WHERE LOWER(TRIM(e.department)) = LOWER(TRIM(d.name))) AS employee_count
+         FROM departments d
+         ${where}
+         ORDER BY ${sortCol} ${dir}, d.name ASC
+         LIMIT $${idx++} OFFSET $${idx++}`,
+        [...values, filters.limit, offset],
+      ),
+    ]);
+    return { departments: listRes.rows, total: Number(countRes.rows[0]?.count ?? 0) };
+  },
+
   async findById(id: string, client?: PoolClient): Promise<DepartmentRecord | null> {
     const { rows } = await runQuery<DepartmentRecord>(
       client,

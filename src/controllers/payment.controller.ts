@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import type { z } from "zod";
-import { PaymentService } from "../services/payment/payment.service";
+import { PaymentService, getRevenueOverview } from "../services/payment/payment.service";
 import type { PaymentListFilters } from "../models/payment.model";
 import { AppError } from "../utils/AppError";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -112,6 +112,17 @@ export const PaymentController = {
       success: true,
       message: "Payments fetched",
       data: { payments },
+    });
+  }),
+
+  /** Admin: dynamic monthly revenue overview (all available years, zero-filled months). */
+  revenueOverview: asyncHandler(async (req: Request, res: Response) => {
+    const year = typeof req.query.year === "string" ? req.query.year : undefined;
+    const revenue = await getRevenueOverview(year);
+    return res.status(200).json({
+      success: true,
+      message: "Revenue overview fetched",
+      data: revenue,
     });
   }),
 

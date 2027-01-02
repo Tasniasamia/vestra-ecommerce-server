@@ -34,6 +34,28 @@ export const HrmDepartmentService = {
     return DepartmentModel.list(includeInactive);
   },
 
+  async listPaginated(filters: {
+    include_inactive?: boolean;
+    is_active?: boolean;
+    search?: string;
+    page?: number;
+    limit?: number;
+    sort_by?: string;
+    sort_dir?: "asc" | "desc";
+  }): Promise<{ departments: DepartmentRecord[]; total: number }> {
+    const page = Math.max(1, filters.page ?? 1);
+    const limit = Math.min(100, Math.max(1, filters.limit ?? 100));
+    return DepartmentModel.listPaginated({
+      search: filters.search,
+      isActive: filters.is_active,
+      includeInactive: Boolean(filters.include_inactive),
+      page,
+      limit,
+      sortBy: filters.sort_by,
+      sortDir: filters.sort_dir,
+    });
+  },
+
   async create(input: CreateDepartmentInput, actor: Actor) {
     const name = input.name.trim();
     return withTransaction(async (client) => {

@@ -104,6 +104,26 @@ const workingDaysSchema = z
   .max(7)
   .refine((days) => new Set(days).size === days.length, "Working days must be unique");
 
+const weekendDaysSchema = z
+  .array(z.coerce.number().int().min(0).max(6))
+  .max(2, "Select at most 2 weekend days")
+  .refine((days) => new Set(days).size === days.length, "Weekend days must be unique");
+
+function validateWeekendOverlap(
+  data: { weekend_days?: number[] | null; working_days?: number[] | null },
+  ctx: z.RefinementCtx,
+) {
+  if (!data.weekend_days || !data.working_days) return;
+  const overlap = data.weekend_days.filter((day) => data.working_days!.includes(day));
+  if (overlap.length > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["weekend_days"],
+      message: "Weekend days cannot overlap with standard working days.",
+    });
+  }
+}
+
 export const createEmployeeBodySchema = z
   .object({
     user_id: uuidSchema.optional(),
@@ -125,6 +145,7 @@ export const createEmployeeBodySchema = z
     present_address: z.string().trim().max(500).optional(),
     assigned_shift_id: uuidSchema.nullable().optional(),
     working_days: workingDaysSchema.nullable().optional(),
+    weekend_days: weekendDaysSchema.nullable().optional(),
     schedule_start_time: timeSchema.nullable().optional(),
     schedule_end_time: timeSchema.nullable().optional(),
     schedule_break_minutes: z.coerce.number().int().min(0).max(720).nullable().optional(),
@@ -132,6 +153,7 @@ export const createEmployeeBodySchema = z
     schedule_custom_enabled: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
+    validateWeekendOverlap(data, ctx);
     if (!data.user_id) {
       if (!data.full_name) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["full_name"], message: "Full name is required for a new employee account" });
@@ -158,24 +180,27 @@ export const createEmployeeBodySchema = z
     }
   });
 
-export const updateEmployeeBodySchema = z.object({
-  employee_code: z.string().trim().min(1).max(50).nullable().optional(),
-  department: z.string().trim().max(120).nullable().optional(),
-  designation: z.string().trim().max(120).nullable().optional(),
-  joined_at: dateOnlySchema.optional(),
-  status: employeeStatusSchema.optional(),
-  termination_date: dateOnlySchema.nullable().optional(),
-  employment_type: employmentTypeSchema.optional(),
-  work_location: z.string().trim().max(160).nullable().optional(),
-  present_address: z.string().trim().max(500).nullable().optional(),
-  assigned_shift_id: uuidSchema.nullable().optional(),
-  working_days: workingDaysSchema.nullable().optional(),
-  schedule_start_time: timeSchema.nullable().optional(),
-  schedule_end_time: timeSchema.nullable().optional(),
-  schedule_break_minutes: z.coerce.number().int().min(0).max(720).nullable().optional(),
-  schedule_crosses_midnight: z.boolean().nullable().optional(),
-  schedule_custom_enabled: z.boolean().optional(),
-});
+export const updateEmployeeBodySchema = z
+  .object({
+    employee_code: z.string().trim().min(1).max(50).nullable().optional(),
+    department: z.string().trim().max(120).nullable().optional(),
+    designation: z.string().trim().max(120).nullable().optional(),
+    joined_at: dateOnlySchema.optional(),
+    status: employeeStatusSchema.optional(),
+    termination_date: dateOnlySchema.nullable().optional(),
+    employment_type: employmentTypeSchema.optional(),
+    work_location: z.string().trim().max(160).nullable().optional(),
+    present_address: z.string().trim().max(500).nullable().optional(),
+    assigned_shift_id: uuidSchema.nullable().optional(),
+    working_days: workingDaysSchema.nullable().optional(),
+    weekend_days: weekendDaysSchema.nullable().optional(),
+    schedule_start_time: timeSchema.nullable().optional(),
+    schedule_end_time: timeSchema.nullable().optional(),
+    schedule_break_minutes: z.coerce.number().int().min(0).max(720).nullable().optional(),
+    schedule_crosses_midnight: z.boolean().nullable().optional(),
+    schedule_custom_enabled: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => validateWeekendOverlap(data, ctx));
 
 export const salaryRevisionBodySchema = z.object({
   effective_from: dateOnlySchema,
@@ -185,10 +210,21 @@ export const salaryRevisionBodySchema = z.object({
   transport_allowance: moneySchema.default(0),
   other_allowances: moneySchema.default(0),
   currency: z.string().trim().toUpperCase().length(3).default("BDT"),
-  change_type: z.enum(["increment", "promotion", "adjustment", "correction"]),
-  designation: z.string().trim().max(120).optional(),
-  department: z.string().trim().max(120).optional(),
+  change_type: z.enum(["increment", "decrement", "promotion", "adjustment", "correction"]),
+  designation: z.string().trim().min(1, "Designation is required").max(120),
+  department: z.string().trim().min(1, "Department is required").max(120),
   reason: z.string().trim().max(1000).optional(),
+});
+
+export const salaryHistoryQuerySchema = z.object({
+  from: dateOnlySchema.optional(),
+  to: dateOnlySchema.optional(),
+  change_type: z
+    .enum(["initial", "increment", "decrement", "promotion", "adjustment", "correction"])
+    .optional(),
+  department: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 
 export const listEmployeesQuerySchema = z.object({
@@ -216,11 +252,27 @@ export const updateDepartmentBodySchema = z.object({
   is_active: z.boolean().optional(),
 });
 
+const optionalBooleanQuery = z.preprocess(
+  (v) => {
+    if (v === undefined || v === null || v === "") return undefined;
+    if (v === true || v === "true" || v === "1") return true;
+    if (v === false || v === "false" || v === "0") return false;
+    return v;
+  },
+  z.boolean().optional(),
+);
+
 export const listDepartmentsQuerySchema = z.object({
   include_inactive: z
     .union([z.boolean(), z.string()])
     .optional()
     .transform((v) => v === true || v === "true" || v === "1"),
+  is_active: optionalBooleanQuery,
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(100),
+  sort_by: z.enum(["name", "created_at", "updated_at", "employee_count"]).optional().default("name"),
+  sort_dir: z.enum(["asc", "desc"]).optional().default("asc"),
 });
 
 /* ------------------------- Shifts & schedules ---------------------------- */
@@ -274,7 +326,9 @@ export const listSchedulesQuerySchema = z.object({
   from: dateOnlySchema.optional(),
   to: dateOnlySchema.optional(),
   employee_id: uuidSchema.optional(),
-  status: z.enum(["assigned", "completed", "cancelled", "swapped"]).optional(),
+  status: z
+    .enum(["assigned", "worked", "attempt", "absent", "completed", "cancelled", "swapped"])
+    .optional(),
   ...paginationShape,
 });
 
@@ -454,6 +508,8 @@ export const listLeaveRequestsQuerySchema = z.object({
   status: z.enum(["pending", "approved", "rejected", "cancelled"]).optional(),
   from: dateOnlySchema.optional(),
   to: dateOnlySchema.optional(),
+  search: z.string().trim().max(120).optional(),
+  department: z.string().trim().max(120).optional(),
   ...paginationShape,
 });
 
@@ -472,17 +528,24 @@ export const adjustLeaveBalanceBodySchema = z.object({
 
 /* ----------------------------- Shift exchange ---------------------------- */
 
-const derivedScheduleRefSchema = z
-  .string()
-  .trim()
-  .regex(/^derived-\d{4}-\d{2}-\d{2}$/, "Invalid schedule reference");
-const scheduleRefSchema = z.union([uuidSchema, derivedScheduleRefSchema]);
-
 export const createShiftExchangeBodySchema = z.object({
-  requester_schedule_id: scheduleRefSchema,
-  target_schedule_id: scheduleRefSchema,
+  work_date: dateOnlySchema,
   target_employee_id: uuidSchema,
   requester_note: z.string().trim().max(500).optional(),
+});
+
+export const shiftExchangeCalendarQuerySchema = z.object({
+  month: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Month must use YYYY-MM format")
+    .optional(),
+  from: dateOnlySchema.optional(),
+  to: dateOnlySchema.optional(),
+});
+
+export const shiftExchangeColleaguesQuerySchema = z.object({
+  work_date: dateOnlySchema,
 });
 
 export const shiftExchangeTokenRespondBodySchema = z.object({
@@ -659,6 +722,7 @@ export type UpdateLeaveTypeInput = z.infer<typeof updateLeaveTypeBodySchema>;
 export type CreateSelfLeaveRequestInput = z.infer<typeof createSelfLeaveRequestBodySchema>;
 export type CreateAdminLeaveRequestInput = z.infer<typeof createAdminLeaveRequestBodySchema>;
 export type CreateShiftExchangeInput = z.infer<typeof createShiftExchangeBodySchema>;
+export type ShiftExchangeCalendarQuery = z.infer<typeof shiftExchangeCalendarQuerySchema>;
 export type CreatePayrollPolicyInput = z.infer<typeof createPayrollPolicyBodySchema>;
 export type CreatePayrollRunInput = z.infer<typeof createPayrollRunBodySchema>;
 export type CreatePayrollAdjustmentInput = z.infer<typeof createPayrollAdjustmentBodySchema>;

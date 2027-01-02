@@ -511,6 +511,34 @@ export const PaymentModel = {
     return { items: rows.map(mapPayment), total };
   },
 
+  async revenueByMonth(): Promise<
+    Array<{ year: number; month: number; currency: string; total: number }>
+  > {
+    const timestamp = "COALESCE(p.paid_at, p.created_at)";
+    const { rows } = await query<{
+      year: number;
+      month: number;
+      currency: string;
+      total: string | number;
+    }>(
+      `SELECT EXTRACT(YEAR FROM (${timestamp} AT TIME ZONE 'Asia/Dhaka'))::int AS year,
+              EXTRACT(MONTH FROM (${timestamp} AT TIME ZONE 'Asia/Dhaka'))::int AS month,
+              UPPER(COALESCE(NULLIF(p.currency, ''), o.currency, 'BDT')) AS currency,
+              COALESCE(SUM(p.amount), 0) AS total
+       FROM payments p
+       LEFT JOIN orders o ON o.id = p.order_id
+       WHERE (${EFFECTIVE_PAYMENT_STATUS_SQL}) = 'success'
+       GROUP BY 1, 2, 3
+       ORDER BY 1 DESC, 2 ASC`,
+    );
+    return rows.map((r) => ({
+      year: Number(r.year),
+      month: Number(r.month),
+      currency: r.currency,
+      total: Number(r.total),
+    }));
+  },
+
   async aggregate(filters?: { userId?: string; orderId?: number }): Promise<PaymentAmountRow[]> {
     const conditions: string[] = [];
     const values: unknown[] = [];

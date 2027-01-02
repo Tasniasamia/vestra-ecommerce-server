@@ -273,11 +273,11 @@ export const LookModel = {
     let idx = 2;
 
     if (input.name !== undefined) {
-      fields.push(`name = $${idx++}::jsonb`);
+      fields.push(`name = looks.name || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.name));
     }
     if (input.title !== undefined) {
-      fields.push(`title = $${idx++}::jsonb`);
+      fields.push(`title = looks.title || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.title));
     }
     if (input.imageUrl !== undefined) {

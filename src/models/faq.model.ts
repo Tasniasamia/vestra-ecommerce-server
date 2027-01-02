@@ -134,12 +134,13 @@ export const FaqModel = {
     const values: unknown[] = [id];
     let idx = 2;
 
+    // Merge JSONB translations instead of overwriting so other languages survive.
     if (input.question !== undefined) {
-      fields.push(`question = $${idx++}::jsonb`);
+      fields.push(`question = faqs.question || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.question));
     }
     if (input.answer !== undefined) {
-      fields.push(`answer = $${idx++}::jsonb`);
+      fields.push(`answer = faqs.answer || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.answer));
     }
     if (input.category !== undefined) {

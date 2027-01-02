@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg";
 import { pool, query, runQuery, withTransaction } from "../../config/db";
-import { HrmEmployeeModel, type SalaryRevisionRecord } from "../../models/hrm/employee.model";
+import { HrmEmployeeModel, grossSalaryFromRevision, type SalaryRevisionRecord } from "../../models/hrm/employee.model";
+import { CurrencyModel } from "../../models/currency.model";
 import { PermissionModel, type EmployeePermissionRow } from "../../models/permission.model";
 import { TokenModel } from "../../models/token.model";
 import { HrmAuditService } from "./audit.service";
@@ -55,9 +56,56 @@ function normalizeWorkingDaysInput(value: number[] | null | undefined): number[]
   return cleaned.length > 0 ? cleaned : null;
 }
 
+function normalizeWeekendDaysInput(value: number[] | null | undefined): number[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const cleaned = Array.from(new Set(value)).sort((a, b) => a - b);
+  if (cleaned.length > 2) {
+    throw new AppError("Select at most 2 weekend days.", 400);
+  }
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function assertWeekendDisjoint(
+  workingDays: number[] | null,
+  weekendDays: number[] | null,
+  message = "Weekend days cannot overlap with standard working days.",
+) {
+  if (!workingDays || !weekendDays) return;
+  if (weekendDays.some((day) => workingDays.includes(day))) {
+    throw new AppError(message, 400);
+  }
+}
+
+function toCents(value: unknown): number {
+  return Math.round(Number(value ?? 0) * 100);
+}
+
+async function comparableGross(
+  amount: number,
+  fromCurrency: string,
+  toCurrency: string,
+): Promise<number> {
+  const fromCode = String(fromCurrency || "BDT").toUpperCase();
+  const toCode = String(toCurrency || "BDT").toUpperCase();
+  if (fromCode === toCode) return amount;
+  const [fromCur, toCur] = await Promise.all([
+    CurrencyModel.findByCode(fromCode),
+    CurrencyModel.findByCode(toCode),
+  ]);
+  if (!fromCur || !toCur || !(Number(fromCur.rate_to_bdt) > 0) || !(Number(toCur.rate_to_bdt) > 0)) {
+    throw new AppError(
+      "Currency conversion rate is unavailable for comparing salary changes.",
+      400,
+    );
+  }
+  return Math.round(((amount * Number(fromCur.rate_to_bdt)) / Number(toCur.rate_to_bdt) + Number.EPSILON) * 100) / 100;
+}
+
 interface ScheduleValidationInput {
   assignedShiftId: string | null;
   workingDays: number[] | null;
+  weekendDays: number[] | null;
   scheduleStartTime: string | null;
   scheduleEndTime: string | null;
   scheduleBreakMinutes: number | null;
@@ -71,6 +119,7 @@ async function validateWorkConfig(
     employment_type?: string;
     assigned_shift_id?: string | null;
     working_days?: number[] | null;
+    weekend_days?: number[] | null;
     schedule_start_time?: string | null;
     schedule_end_time?: string | null;
     schedule_break_minutes?: number | null;
@@ -122,6 +171,7 @@ async function validateWorkConfig(
       employment_type: employeeLike.employment_type ?? "full_time",
       assigned_shift_id: employeeLike.assigned_shift_id ?? null,
       working_days: employeeLike.working_days ?? null,
+      weekend_days: employeeLike.weekend_days ?? null,
       schedule_start_time: hasCustomStart ? employeeLike.schedule_start_time ?? null : null,
       schedule_end_time: hasCustomEnd ? employeeLike.schedule_end_time ?? null : null,
       schedule_break_minutes: customEnabled ? employeeLike.schedule_break_minutes ?? null : null,
@@ -202,7 +252,7 @@ export const HrmEmployeeService = {
   async getDetail(id: string) {
     const employee = await HrmEmployeeModel.findByIdWithUser(id);
     if (!employee) throw new AppError("Employee not found.", 404);
-    const revisions = await HrmEmployeeModel.listSalaryRevisions(id);
+    const { revisions } = await HrmEmployeeModel.listSalaryRevisions(id);
     const permissions = mapPermissionRows(await PermissionModel.listByUser(String(employee.user_id)));
     const shift: ShiftRecord | null =
       employee.assigned_shift_id && employee.assigned_shift_start_time
@@ -235,6 +285,7 @@ export const HrmEmployeeService = {
         employment_type: String(employee.employment_type ?? "full_time"),
         assigned_shift_id: (employee.assigned_shift_id as string | null) ?? null,
         working_days: (employee.working_days as number[] | null) ?? null,
+        weekend_days: (employee.weekend_days as number[] | null) ?? null,
         schedule_start_time: (employee.schedule_start_time as string | null) ?? null,
         schedule_end_time: (employee.schedule_end_time as string | null) ?? null,
         schedule_break_minutes: (employee.schedule_break_minutes as number | null) ?? null,
@@ -257,6 +308,7 @@ export const HrmEmployeeService = {
       work_config: {
         employment_type: workConfig.employmentType,
         working_days: workConfig.workingDays,
+        weekend_days: workConfig.weekendDays,
         effective_shift: workConfig.shift,
       },
     };
@@ -307,9 +359,11 @@ export const HrmEmployeeService = {
             );
           }
           const passwordHash = await hashPassword(input.password!);
+          // Admin-created employee accounts start unverified: first login
+          // triggers email OTP verification before a session is issued.
           const createdUser = await client.query<UserRecord>(
             `INSERT INTO users (full_name, email, password_hash, phone, role, is_verified, is_active)
-             VALUES ($1, LOWER($2), $3, $4, 'employee', TRUE, TRUE)
+             VALUES ($1, LOWER($2), $3, $4, 'employee', FALSE, TRUE)
              RETURNING *`,
             [input.full_name!, input.email!, passwordHash, input.phone ?? null],
           );
@@ -318,6 +372,8 @@ export const HrmEmployeeService = {
         }
 
         const workingDays = normalizeWorkingDaysInput(input.working_days) ?? null;
+        const weekendDays = normalizeWeekendDaysInput(input.weekend_days) ?? null;
+        assertWeekendDisjoint(workingDays, weekendDays);
         const customEnabled = Boolean(input.schedule_custom_enabled);
         const scheduleStartTime =
           customEnabled && input.schedule_start_time
@@ -350,6 +406,7 @@ export const HrmEmployeeService = {
             employment_type: input.employment_type ?? "full_time",
             assigned_shift_id: input.assigned_shift_id ?? null,
             working_days: workingDays,
+            weekend_days: weekendDays,
             schedule_start_time: scheduleStartTime,
             schedule_end_time: scheduleEndTime,
             schedule_break_minutes: scheduleBreakMinutes,
@@ -394,6 +451,7 @@ export const HrmEmployeeService = {
             presentAddress: input.present_address ?? null,
             assignedShiftId: input.assigned_shift_id ?? null,
             workingDays,
+            weekendDays,
             scheduleStartTime,
             scheduleEndTime,
             scheduleBreakMinutes,
@@ -489,6 +547,11 @@ export const HrmEmployeeService = {
         input.working_days !== undefined
           ? normalizeWorkingDaysInput(input.working_days) ?? null
           : existing.working_days ?? null;
+      const mergedWeekendDays =
+        input.weekend_days !== undefined
+          ? normalizeWeekendDaysInput(input.weekend_days) ?? null
+          : existing.weekend_days ?? null;
+      assertWeekendDisjoint(mergedWorkingDays, mergedWeekendDays);
       const mergedShiftId =
         input.assigned_shift_id !== undefined
           ? input.assigned_shift_id
@@ -538,6 +601,7 @@ export const HrmEmployeeService = {
       const scheduleTouched =
         input.assigned_shift_id !== undefined ||
         input.working_days !== undefined ||
+        input.weekend_days !== undefined ||
         input.schedule_start_time !== undefined ||
         input.schedule_end_time !== undefined ||
         input.schedule_break_minutes !== undefined ||
@@ -552,6 +616,7 @@ export const HrmEmployeeService = {
             employment_type: input.employment_type ?? existing.employment_type,
             assigned_shift_id: mergedShiftId,
             working_days: mergedWorkingDays,
+            weekend_days: mergedWeekendDays,
             schedule_start_time: mergedStart,
             schedule_end_time: mergedEnd,
             schedule_break_minutes: mergedBreak,
@@ -600,6 +665,7 @@ export const HrmEmployeeService = {
             input.working_days !== undefined
               ? normalizeWorkingDaysInput(input.working_days) ?? null
               : undefined,
+          weekendDays: input.weekend_days !== undefined ? mergedWeekendDays : undefined,
           scheduleStartTime: mergedStart,
           scheduleEndTime: mergedEnd,
           scheduleBreakMinutes: mergedBreak,
@@ -712,25 +778,108 @@ export const HrmEmployeeService = {
     return { id, name: employeeName, email: userEmail };
   },
 
-  async getSalaryHistory(employeeId: string): Promise<SalaryRevisionRecord[]> {
+  async getSalaryHistory(
+    employeeId: string,
+    filters?: {
+      from?: string;
+      to?: string;
+      changeType?: string;
+      department?: string;
+      page?: number;
+      limit?: number;
+    },
+  ): Promise<{ revisions: SalaryRevisionRecord[]; total: number }> {
     const employee = await HrmEmployeeModel.findById(employeeId);
     if (!employee) throw new AppError("Employee not found.", 404);
-    return HrmEmployeeModel.listSalaryRevisions(employeeId);
+    return HrmEmployeeModel.listSalaryRevisions(employeeId, filters);
   },
 
   async addSalaryRevision(employeeId: string, input: SalaryRevisionInput, actor: Actor) {
-    const result = await withTransaction(async (client) => {
+    const lookup = await withTransaction(async (client) => {
       const employee = await HrmEmployeeModel.findById(employeeId, client);
       if (!employee) throw new AppError("Employee not found.", 404);
       if (employee.joined_at && input.effective_from < employee.joined_at) {
         throw new AppError("Effective date cannot be before the employee's joining date.", 400);
       }
+      const designation = input.designation.trim();
+      const department = input.department.trim();
+      if (!designation) throw new AppError("Designation is required.", 400);
+      if (!department) throw new AppError("Department is required.", 400);
+
       const allowances =
         input.house_rent_allowance +
         input.medical_allowance +
         input.transport_allowance +
         input.other_allowances;
       const gross = Math.round((input.basic_salary + allowances + Number.EPSILON) * 100) / 100;
+      const currency = input.currency.toUpperCase();
+
+      const { revisions } = await HrmEmployeeModel.listSalaryRevisions(employeeId);
+      const previous = revisions[0] ?? null;
+      if (previous) {
+        const unchanged =
+          toCents(previous.basic_salary) === toCents(input.basic_salary) &&
+          toCents(previous.house_rent_allowance) === toCents(input.house_rent_allowance) &&
+          toCents(previous.medical_allowance) === toCents(input.medical_allowance) &&
+          toCents(previous.transport_allowance) === toCents(input.transport_allowance) &&
+          toCents(previous.other_allowances) === toCents(input.other_allowances) &&
+          String(previous.currency || "BDT").toUpperCase() === currency &&
+          String(previous.designation ?? "").trim() === designation &&
+          String(previous.department ?? "").trim() === department;
+        if (unchanged) {
+          return { unchanged: true as const, employee };
+        }
+
+        const previousGrossRaw = grossSalaryFromRevision(previous);
+        const previousGross = await comparableGross(
+          previousGrossRaw,
+          previous.currency || "BDT",
+          currency,
+        );
+        const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+        const newGross = round2(gross);
+        const prevGross = round2(previousGross);
+        if (input.change_type === "increment" && !(newGross > prevGross)) {
+          throw new AppError(
+            "Increment requires the new gross salary to be greater than the previous gross salary.",
+            400,
+          );
+        }
+        if (input.change_type === "decrement" && !(newGross < prevGross)) {
+          throw new AppError(
+            "Decrement requires the new gross salary to be less than the previous gross salary.",
+            400,
+          );
+        }
+        if (input.change_type === "promotion" && newGross < prevGross) {
+          throw new AppError(
+            "Promotion cannot reduce the gross salary. Use decrement for a salary reduction.",
+            400,
+          );
+        }
+      }
+      return { unchanged: false as const, employee };
+    });
+
+    if (lookup.unchanged) {
+      return {
+        ...(await this.getDetail(employeeId)),
+        unchanged: true,
+        message: "No changes detected.",
+      };
+    }
+
+    const result = await withTransaction(async (client) => {
+      const employee = await HrmEmployeeModel.findById(employeeId, client);
+      if (!employee) throw new AppError("Employee not found.", 404);
+      const allowances =
+        input.house_rent_allowance +
+        input.medical_allowance +
+        input.transport_allowance +
+        input.other_allowances;
+      const gross = Math.round((input.basic_salary + allowances + Number.EPSILON) * 100) / 100;
+      const designation = input.designation.trim();
+      const department = input.department.trim();
 
       const revision = await HrmEmployeeModel.insertSalaryRevision(client, {
         employeeId,
@@ -742,14 +891,14 @@ export const HrmEmployeeService = {
         otherAllowances: input.other_allowances,
         currency: input.currency,
         changeType: input.change_type,
-        designation: input.designation ?? null,
-        department: input.department ?? null,
+        designation,
+        department,
         reason: input.reason ?? null,
         createdBy: actor.userId,
       });
 
-      const newDesignation = input.designation ?? employee.designation;
-      const newDepartment = input.department ?? employee.department;
+      const newDesignation = designation;
+      const newDepartment = department;
       await ensureDepartmentExists(client, newDepartment);
       await client.query(
         `UPDATE employees
@@ -784,7 +933,7 @@ export const HrmEmployeeService = {
       link: "/employee/payslips",
     });
 
-    return this.getDetail(employeeId);
+    return { ...(await this.getDetail(employeeId)), unchanged: false };
   },
 
   async getPermissions(employeeId: string) {

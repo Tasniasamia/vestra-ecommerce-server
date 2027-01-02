@@ -54,8 +54,9 @@ export async function sendOtpEmail(to: string, fullName: string, otp: string, pu
 
   if (!transporter) {
     if (env.NODE_ENV === "development") {
+      // Never write OTP codes to logs; only indicate configuration status.
       console.warn(
-        `[SMTP NOT CONFIGURED] Set APP_USER & APP_PASSWORD in server/.env. Dev OTP for ${recipient} (${purpose}): ${otp}`,
+        `[SMTP NOT CONFIGURED] Email OTP for ${recipient} (${purpose}) was generated but not delivered. Configure APP_USER & APP_PASSWORD.`,
       );
       return;
     }

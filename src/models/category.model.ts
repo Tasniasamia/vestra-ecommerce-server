@@ -179,15 +179,15 @@ export const CategoryModel = {
       values.push(input.slug);
     }
     if (input.name !== undefined) {
-      fields.push(`name = $${idx++}::jsonb`);
+      fields.push(`name = categories.name || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.name));
     }
     if (input.title !== undefined) {
-      fields.push(`title = $${idx++}::jsonb`);
+      fields.push(`title = categories.title || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.title));
     }
     if (input.description !== undefined) {
-      fields.push(`description = $${idx++}::jsonb`);
+      fields.push(`description = categories.description || $${idx++}::jsonb`);
       values.push(JSON.stringify(input.description));
     }
     if (input.imageUrl !== undefined) {

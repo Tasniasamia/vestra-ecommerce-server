@@ -7,7 +7,10 @@ import { AppError } from "../../utils/AppError";
 import { addDays, eachDate, todayDhaka } from "../../utils/hrm-date";
 import { HrmLeaveService } from "./leave.service";
 import { round2 } from "./helpers";
-import { resolveScheduleCalendar } from "./schedule-resolver";
+import {
+  getExpectedScheduleFromCalendarDay,
+  resolveScheduleCalendar,
+} from "./schedule-resolver";
 
 export interface PerformanceRow {
   employee_id: string;
@@ -179,7 +182,7 @@ async function computePerformanceRows(filters: {
       `SELECT employee_id, COUNT(*)::int AS scheduled_days
        FROM employee_schedules
        WHERE work_date >= $1::date AND work_date <= $2::date
-         AND status IN ('assigned','completed','swapped')
+         AND status IN ('assigned','worked','attempt','absent','completed')
        GROUP BY employee_id`,
       [from, to],
     ),
@@ -212,8 +215,9 @@ async function computePerformanceRows(filters: {
     const attendanceRate = Math.min(100, round2((weightedPresent / expected) * 100));
     const attended = Math.max(0, totalRecords - absent);
     const lateOccurrences = late + early + lateAndEarly;
+    const onTimeAttended = Math.max(0, attended - lateOccurrences);
     const punctualityRate =
-      attended > 0 ? Math.max(0, round2(100 - (lateOccurrences / attended) * 100)) : 100;
+      attended > 0 ? Math.max(0, Math.min(100, round2((onTimeAttended / attended) * 100))) : 100;
     const overtimeMinutes = Number(a?.overtime_minutes ?? 0);
     const overtimeScore = Math.min(
       100,
@@ -408,7 +412,7 @@ export const HrmInsightsService = {
     // the employee's actual schedule (including custom start/end/break).
     const todayCalendar = await resolveScheduleCalendar(employeeRecord, today, today);
     const todayDay = todayCalendar.byDate.get(today) ?? null;
-    const todaySchedule = todayDay?.resolved ?? null;
+    const todaySchedule = getExpectedScheduleFromCalendarDay(todayDay);
     const workConfig = todayCalendar.config;
     const fourteenDayCalendar = await resolveScheduleCalendar(
       employeeRecord,
@@ -460,6 +464,7 @@ export const HrmInsightsService = {
         present_days: number;
         late_days: number;
         early_leave_days: number;
+        late_and_early_days: number;
         half_days: number;
         absent_days: number;
         total_late_minutes: number;
@@ -473,6 +478,7 @@ export const HrmInsightsService = {
            COUNT(*) FILTER (WHERE status = 'present')::int AS present_days,
            COUNT(*) FILTER (WHERE status IN ('late','late_and_early'))::int AS late_days,
            COUNT(*) FILTER (WHERE status IN ('early_leave','late_and_early'))::int AS early_leave_days,
+           COUNT(*) FILTER (WHERE status = 'late_and_early')::int AS late_and_early_days,
            COUNT(*) FILTER (WHERE status = 'half_day')::int AS half_days,
            COUNT(*) FILTER (WHERE status = 'absent')::int AS absent_days,
            COALESCE(SUM(late_minutes), 0)::int AS total_late_minutes,
@@ -484,7 +490,7 @@ export const HrmInsightsService = {
          WHERE employee_id = $1 AND work_date >= $2::date AND work_date <= $3::date`,
         [employeeId, monthStart, monthEnd],
       ),
-      HrmEmployeeModel.listSalaryRevisions(employeeId),
+      HrmEmployeeModel.listSalaryRevisions(employeeId).then((res) => res.revisions),
       computePerformanceRows({ from: monthStart, to: monthEnd }).catch(() => null),
       HrmActivityModel.sessionSummaryForUser(userId).catch(() => null),
     ]);
@@ -494,6 +500,7 @@ export const HrmInsightsService = {
       present_days: 0,
       late_days: 0,
       early_leave_days: 0,
+      late_and_early_days: 0,
       half_days: 0,
       absent_days: 0,
       total_late_minutes: 0,
@@ -520,18 +527,24 @@ export const HrmInsightsService = {
       : null;
 
     const upcomingSchedules = fourteenDayCalendar.days
-      .filter((day) => day.resolved && day.resolved.status === "assigned")
-      .map((day) => ({
-        id: day.resolved!.scheduleId ?? `derived-${day.date}`,
+      .map((day) => ({ day, expected: getExpectedScheduleFromCalendarDay(day) }))
+      .filter(
+        (item): item is { day: (typeof fourteenDayCalendar.days)[number]; expected: NonNullable<typeof item.expected> } =>
+          Boolean(item.expected) && item.expected!.status === "assigned",
+      )
+      .map(({ day, expected }) => ({
+        id: expected.scheduleId ?? `derived-${day.date}`,
         employee_id: employeeId,
-        shift_id: day.resolved!.shiftId,
+        shift_id: expected.shiftId,
         work_date: day.date,
-        scheduled_start: day.resolved!.scheduledStart,
-        scheduled_end: day.resolved!.scheduledEnd,
-        status: day.resolved!.status,
-        shift_name: day.resolved!.shiftName,
-        break_minutes: day.resolved!.breakMinutes,
-        is_derived: !day.resolved!.scheduleId,
+        scheduled_start: expected.scheduledStart,
+        scheduled_end: expected.scheduledEnd,
+        status: expected.status,
+        shift_name: expected.shiftName,
+        break_minutes: expected.breakMinutes,
+        crosses_midnight: expected.crossesMidnight,
+        source: expected.source,
+        is_derived: !expected.scheduleId,
       }));
 
     return {
@@ -541,23 +554,22 @@ export const HrmInsightsService = {
       work_config: {
         employment_type: workConfig.employmentType,
         working_days: workConfig.workingDays,
+        weekend_days: workConfig.weekendDays,
         effective_shift: workConfig.shift,
       },
       today_schedule: todaySchedule,
       today_is_working_day: todayDay
-        ? todaySchedule !== null ||
-          Boolean(todayDay.explicitActive) ||
-          (workConfig.workingDays
-            ? Boolean(todayDay.patternWorkingDay)
-            : !Boolean(todayDay.patternWeeklyOff))
+        ? todaySchedule !== null || Boolean(todayDay.explicitActive)
         : null,
-      today_note: todayDay?.isHoliday
+      today_note: todayDay?.isHoliday && !todayDay.explicitExchange
         ? `Holiday: ${todayDay.holiday?.name ?? "Company holiday"}`
-        : todayDay?.explicitCancelled
-          ? "Today's shift was cancelled."
-          : todayDay?.explicitSwapped
-            ? "Today's shift was exchanged away."
-            : null,
+        : todayDay?.fullDayLeave && !todayDay.explicitExchange
+          ? `On approved leave: ${todayDay.leaveTypeName ?? "Leave"}`
+          : todayDay?.explicitCancelled
+            ? "Today's shift was cancelled."
+            : todayDay?.explicitSwapped
+              ? "Today's shift was exchanged away."
+              : null,
       month_period: { from: monthStart, to: monthEnd },
       monthly_attendance: monthlyAttendance,
       performance,

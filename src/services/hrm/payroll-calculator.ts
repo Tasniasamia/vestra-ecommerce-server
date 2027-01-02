@@ -54,6 +54,8 @@ export interface PayrollAttendanceSnapshot {
  */
 export interface PayrollWorkScheduleSnapshot {
   workingDays: number[] | null;
+  /** Configured weekend days (0 = Sunday ... 6 = Saturday). Never normal working days. */
+  weekendDays?: number[] | null;
   dailyWorkingMinutes: number | null;
   shiftName: string | null;
   startTime: string | null;
@@ -148,6 +150,11 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
     workSchedule?.workingDays && workSchedule.workingDays.length > 0
       ? new Set(workSchedule.workingDays.map((d) => Number(d)))
       : null;
+  const weekendDays = new Set(
+    (workSchedule?.weekendDays ?? [])
+      .map((d) => Number(d))
+      .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6),
+  );
   const weeklyOff = new Set(workingDaysPattern ? [] : (policy.weeklyOffDays ?? []));
   const configuredDailyMinutes =
     workSchedule?.dailyWorkingMinutes && workSchedule.dailyWorkingMinutes > 0
@@ -273,9 +280,12 @@ export function calculatePayrollItem(input: CalculatePayrollItemInput): PayrollC
   for (const date of periodDates) {
     const specialWorkingDay = specialWorkingDayByDate.get(date);
     const weekday = weekdayOfDate(date);
-    const patternWeeklyOff = workingDaysPattern
-      ? !workingDaysPattern.has(weekday)
-      : weeklyOff.has(weekday);
+    const isConfiguredWeekend = weekendDays.has(weekday);
+    const patternWeeklyOff = isConfiguredWeekend
+      ? true
+      : workingDaysPattern
+        ? !workingDaysPattern.has(weekday)
+        : weeklyOff.has(weekday);
     const explicitlyScheduled = scheduledDateSet.has(date);
     const isWeeklyOffDay = patternWeeklyOff && !specialWorkingDay && !explicitlyScheduled;
     const employed = isWithin(date, employmentStart, employmentEnd);

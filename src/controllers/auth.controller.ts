@@ -280,15 +280,35 @@ export const AuthController = {
     // A referral attribution only becomes effective once the customer verifies
     // their email; pending rows never count in performance metrics.
     await SalesmanModel.markAttributionVerified(undefined, user.id);
+    // Successful verification completes the login flow: update last login,
+    // issue tokens and permissions (used for admin-created employee first login).
+    await UserModel.updateLastLogin(user.id);
+    const freshUser = (await UserModel.findById(user.id)) ?? user;
+    const session = await issueAuthSession(freshUser, req);
+    const employee =
+      freshUser.role === "employee" ? await HrmEmployeeModel.findByUserId(freshUser.id) : null;
+    await HrmAuditService.record({
+      actorUserId: freshUser.id,
+      actorEmployeeId: employee?.id ?? null,
+      actorName: freshUser.full_name,
+      actorEmail: freshUser.email,
+      action: "auth.login",
+      entityType: "session",
+      entityId: session.sessionId,
+      metadata: { session_id: session.sessionId, via: "otp_verification" },
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers["user-agent"] ? String(req.headers["user-agent"]) : null,
+    });
 
     return res.status(200).json({
       success: true,
-      message: "Email verified successfully. Please log in to your account.",
+      message: "Email verified successfully.",
       data: {
-        email: user.email,
+        ...session,
+        email: freshUser.email,
         reason: "registration",
         verified: true,
-        user: toSafeUser(user),
+        requiresVerification: false,
       },
     });
   }),

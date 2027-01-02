@@ -42,6 +42,7 @@ export const HrmSchema = {
       -- optional per-employee overrides of the shift start/end/break.
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS assigned_shift_id UUID;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS working_days INTEGER[];
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS weekend_days INTEGER[];
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_start_time TIME;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_end_time TIME;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS schedule_break_minutes INTEGER;
@@ -87,6 +88,22 @@ export const HrmSchema = {
           ALTER TABLE employees
             ADD CONSTRAINT employees_working_days_valid
             CHECK (working_days IS NULL OR (array_length(working_days, 1) BETWEEN 1 AND 7 AND working_days <@ ARRAY[0,1,2,3,4,5,6])) NOT VALID;
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'employees_weekend_days_valid' AND conrelid = 'employees'::regclass
+        ) THEN
+          ALTER TABLE employees
+            ADD CONSTRAINT employees_weekend_days_valid
+            CHECK (weekend_days IS NULL OR (cardinality(weekend_days) BETWEEN 1 AND 2 AND weekend_days <@ ARRAY[0,1,2,3,4,5,6])) NOT VALID;
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'employees_weekend_working_disjoint' AND conrelid = 'employees'::regclass
+        ) THEN
+          ALTER TABLE employees
+            ADD CONSTRAINT employees_weekend_working_disjoint
+            CHECK (weekend_days IS NULL OR working_days IS NULL OR NOT (weekend_days && working_days)) NOT VALID;
         END IF;
       END $$;
 
@@ -165,13 +182,37 @@ export const HrmSchema = {
         other_allowances      NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (other_allowances >= 0),
         currency              VARCHAR(3) NOT NULL DEFAULT 'BDT',
         change_type           VARCHAR(24) NOT NULL DEFAULT 'adjustment'
-                              CHECK (change_type IN ('initial','increment','promotion','adjustment','correction')),
+                              CHECK (change_type IN ('initial','increment','decrement','promotion','adjustment','correction')),
         designation           VARCHAR(120),
         department            VARCHAR(120),
         reason                TEXT,
         created_by            UUID REFERENCES users(id) ON DELETE SET NULL,
-        created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE employee_salary_revisions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+      DO $$
+      DECLARE
+        c record;
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'employee_salary_revisions'::regclass AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%change_type%'
+            AND pg_get_constraintdef(oid) LIKE '%decrement%'
+        ) THEN
+          FOR c IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'employee_salary_revisions'::regclass AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%change_type%'
+          LOOP
+            EXECUTE format('ALTER TABLE employee_salary_revisions DROP CONSTRAINT %I', c.conname);
+          END LOOP;
+          ALTER TABLE employee_salary_revisions
+            ADD CONSTRAINT employee_salary_revisions_change_type_check
+            CHECK (change_type IN ('initial','increment','decrement','promotion','adjustment','correction'));
+        END IF;
+      END $$;
       CREATE INDEX IF NOT EXISTS idx_salary_revisions_employee
         ON employee_salary_revisions(employee_id, effective_from DESC, created_at DESC);
 
@@ -214,8 +255,11 @@ export const HrmSchema = {
         scheduled_start  TIMESTAMPTZ NOT NULL,
         scheduled_end    TIMESTAMPTZ NOT NULL,
         status           VARCHAR(20) NOT NULL DEFAULT 'assigned'
-                         CHECK (status IN ('assigned','completed','cancelled','swapped')),
+                         CHECK (status IN ('assigned','worked','attempt','absent','completed','cancelled','swapped')),
         source_schedule_id UUID REFERENCES employee_schedules(id) ON DELETE SET NULL,
+        shift_exchange_request_id UUID,
+        break_minutes    INTEGER,
+        crosses_midnight BOOLEAN,
         created_by       UUID REFERENCES users(id) ON DELETE SET NULL,
         created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -225,12 +269,15 @@ export const HrmSchema = {
       DECLARE
         c record;
       BEGIN
-        -- Migrate legacy 'scheduled' rows/constraints to the internal 'assigned'
-        -- status. The UI never exposes a "Scheduled" status filter.
+        -- Schedule statuses in the new workflow:
+        --   assigned -> active confirmed exchange assignment awaiting completion
+        --   worked   -> employee clocked out at/after the required end time
+        --   attempt  -> employee clocked out before the required end time
+        --   absent   -> no attendance recorded for a completed expected workday
+        -- Legacy completed/cancelled/swapped values are preserved for history.
         FOR c IN
           SELECT conname FROM pg_constraint
           WHERE conrelid = 'employee_schedules'::regclass AND contype = 'c'
-            AND pg_get_constraintdef(oid) LIKE '%scheduled%'
             AND pg_get_constraintdef(oid) LIKE '%status%'
         LOOP
           EXECUTE format('ALTER TABLE employee_schedules DROP CONSTRAINT %I', c.conname);
@@ -238,24 +285,23 @@ export const HrmSchema = {
         DROP INDEX IF EXISTS uq_employee_schedules_active_date;
         ALTER TABLE employee_schedules ALTER COLUMN status SET DEFAULT 'assigned';
         UPDATE employee_schedules SET status = 'assigned' WHERE status = 'scheduled';
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_constraint
-          WHERE conname = 'employee_schedules_status_check'
-            AND conrelid = 'employee_schedules'::regclass
-        ) THEN
-          ALTER TABLE employee_schedules
-            ADD CONSTRAINT employee_schedules_status_check
-            CHECK (status IN ('assigned','completed','cancelled','swapped'));
-        END IF;
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_employee_schedules_active_date
-          ON employee_schedules(employee_id, work_date) WHERE status = 'assigned';
+        ALTER TABLE employee_schedules
+          ADD CONSTRAINT employee_schedules_status_check
+          CHECK (status IN ('assigned','worked','attempt','absent','completed','cancelled','swapped'));
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_employee_schedules_record_date
+          ON employee_schedules(employee_id, work_date)
+          WHERE status IN ('assigned','worked','attempt','absent');
       END $$;
       -- Custom-schedule employees have no assigned shift template, so the
       -- roster row stores effective timings with a NULL shift_id.
       ALTER TABLE employee_schedules ALTER COLUMN shift_id DROP NOT NULL;
+      ALTER TABLE employee_schedules ADD COLUMN IF NOT EXISTS shift_exchange_request_id UUID;
+      ALTER TABLE employee_schedules ADD COLUMN IF NOT EXISTS break_minutes INTEGER;
+      ALTER TABLE employee_schedules ADD COLUMN IF NOT EXISTS crosses_midnight BOOLEAN;
       CREATE INDEX IF NOT EXISTS idx_schedules_date ON employee_schedules(work_date);
       CREATE INDEX IF NOT EXISTS idx_schedules_employee_date ON employee_schedules(employee_id, work_date DESC);
       CREATE INDEX IF NOT EXISTS idx_schedules_shift ON employee_schedules(shift_id);
+      CREATE INDEX IF NOT EXISTS idx_schedules_shift_exchange ON employee_schedules(shift_exchange_request_id);
 
       CREATE TABLE IF NOT EXISTS attendance_records (
         id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -312,6 +358,23 @@ export const HrmSchema = {
       CREATE INDEX IF NOT EXISTS idx_attendance_employee_date
         ON attendance_records(employee_id, work_date DESC);
       CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(work_date DESC);
+
+      -- Tracks each completed calendar date processed by the post-day schedule
+      -- job so failed runs are retried and completed dates are never duplicated.
+      CREATE TABLE IF NOT EXISTS hrm_daily_schedule_runs (
+        work_date           DATE PRIMARY KEY,
+        status              VARCHAR(16) NOT NULL DEFAULT 'processing'
+                            CHECK (status IN ('processing','completed','failed')),
+        attempts            INTEGER NOT NULL DEFAULT 0,
+        employees_processed INTEGER NOT NULL DEFAULT 0,
+        records_created     INTEGER NOT NULL DEFAULT 0,
+        records_updated     INTEGER NOT NULL DEFAULT 0,
+        attendance_linked   INTEGER NOT NULL DEFAULT 0,
+        last_error          TEXT,
+        started_at          TIMESTAMPTZ,
+        completed_at        TIMESTAMPTZ,
+        updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
 
       CREATE TABLE IF NOT EXISTS holidays (
         id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -418,9 +481,24 @@ export const HrmSchema = {
       CREATE TABLE IF NOT EXISTS shift_exchange_requests (
         id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         requester_employee_id UUID NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
-        requester_schedule_id UUID NOT NULL REFERENCES employee_schedules(id) ON DELETE RESTRICT,
+        requester_schedule_id UUID REFERENCES employee_schedules(id) ON DELETE SET NULL,
         target_employee_id    UUID NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
-        target_schedule_id    UUID NOT NULL REFERENCES employee_schedules(id) ON DELETE RESTRICT,
+        target_schedule_id    UUID REFERENCES employee_schedules(id) ON DELETE SET NULL,
+        work_date             DATE,
+        requester_shift_id    UUID REFERENCES shifts(id) ON DELETE SET NULL,
+        target_shift_id       UUID REFERENCES shifts(id) ON DELETE SET NULL,
+        requester_shift_name  VARCHAR(120),
+        target_shift_name     VARCHAR(120),
+        requester_employment_type VARCHAR(30),
+        target_employment_type    VARCHAR(30),
+        requester_scheduled_start TIMESTAMPTZ,
+        requester_scheduled_end   TIMESTAMPTZ,
+        target_scheduled_start    TIMESTAMPTZ,
+        target_scheduled_end      TIMESTAMPTZ,
+        requester_break_minutes   INTEGER NOT NULL DEFAULT 0,
+        target_break_minutes      INTEGER NOT NULL DEFAULT 0,
+        requester_crosses_midnight BOOLEAN NOT NULL DEFAULT FALSE,
+        target_crosses_midnight    BOOLEAN NOT NULL DEFAULT FALSE,
         status                VARCHAR(24) NOT NULL DEFAULT 'pending_target'
                               CHECK (status IN ('pending_target','pending_approval','approved','rejected','cancelled','expired')),
         requester_note        TEXT,
@@ -432,13 +510,32 @@ export const HrmSchema = {
         created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         CHECK (requester_employee_id <> target_employee_id),
-        CHECK (requester_schedule_id <> target_schedule_id)
+        CHECK (requester_schedule_id IS NULL OR target_schedule_id IS NULL OR requester_schedule_id <> target_schedule_id)
       );
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS work_date DATE;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_shift_id UUID REFERENCES shifts(id) ON DELETE SET NULL;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_shift_id UUID REFERENCES shifts(id) ON DELETE SET NULL;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_shift_name VARCHAR(120);
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_shift_name VARCHAR(120);
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_employment_type VARCHAR(30);
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_employment_type VARCHAR(30);
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_scheduled_start TIMESTAMPTZ;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_scheduled_end TIMESTAMPTZ;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_scheduled_start TIMESTAMPTZ;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_scheduled_end TIMESTAMPTZ;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_break_minutes INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_break_minutes INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS requester_crosses_midnight BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE shift_exchange_requests ADD COLUMN IF NOT EXISTS target_crosses_midnight BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE shift_exchange_requests ALTER COLUMN requester_schedule_id DROP NOT NULL;
+      ALTER TABLE shift_exchange_requests ALTER COLUMN target_schedule_id DROP NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_shift_exchange_requester
         ON shift_exchange_requests(requester_employee_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_shift_exchange_target
         ON shift_exchange_requests(target_employee_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_shift_exchange_status ON shift_exchange_requests(status);
+      CREATE INDEX IF NOT EXISTS idx_shift_exchange_work_date
+        ON shift_exchange_requests(work_date, status);
 
       CREATE TABLE IF NOT EXISTS shift_exchange_tokens (
         id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -454,6 +551,20 @@ export const HrmSchema = {
       );
       CREATE INDEX IF NOT EXISTS idx_shift_tokens_request
         ON shift_exchange_tokens(request_id, recipient_type);
+
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'employee_schedules_shift_exchange_request_fkey'
+            AND conrelid = 'employee_schedules'::regclass
+        ) THEN
+          ALTER TABLE employee_schedules
+            ADD CONSTRAINT employee_schedules_shift_exchange_request_fkey
+            FOREIGN KEY (shift_exchange_request_id)
+            REFERENCES shift_exchange_requests(id) ON DELETE SET NULL;
+        END IF;
+      END $$;
 
       -- Migrate legacy manager-approval naming to approver-based flow (no Manager role).
       DO $$

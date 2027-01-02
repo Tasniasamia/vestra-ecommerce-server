@@ -594,12 +594,16 @@ async function main() {
   });
   expectStatus(shiftRes, 201, "create shift");
   ctx.shiftId = shiftRes.data.shift.id;
+  // Future schedule pre-generation is disabled; for this historical attendance
+  // check, seed equivalent legacy snapshot-less roster rows for the two past
+  // dates directly (the post-day job is not involved in this test).
   for (const workDate of [day1, day2]) {
-    const sched = await api("POST", "/hrm/schedules", {
-      token: adminToken,
-      body: { employee_id: empA.id, shift_id: ctx.shiftId, work_date: workDate },
-    });
-    expectStatus(sched, 201, `schedule A on ${workDate}`);
+    await query(
+      `INSERT INTO employee_schedules
+         (employee_id, shift_id, work_date, scheduled_start, scheduled_end, status)
+       VALUES ($1, $2, $3::date, $4, $5, 'assigned')`,
+      [empA.id, ctx.shiftId, workDate, dhakaIso(workDate, "09:00"), dhakaIso(workDate, "17:00")],
+    );
   }
   const attLate = await api("POST", "/hrm/attendance", {
     token: adminToken,

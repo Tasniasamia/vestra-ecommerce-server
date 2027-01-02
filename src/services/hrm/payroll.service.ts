@@ -197,6 +197,7 @@ async function recalculateRunInTransaction(
       employment_type: emp.employment_type ?? "full_time",
       assigned_shift_id: emp.assigned_shift_id ?? null,
       working_days: emp.working_days ?? null,
+      weekend_days: emp.weekend_days ?? null,
       schedule_start_time: emp.schedule_start_time ?? null,
       schedule_end_time: emp.schedule_end_time ?? null,
       schedule_break_minutes: emp.schedule_break_minutes ?? null,
@@ -284,6 +285,7 @@ async function recalculateRunInTransaction(
       swappedAwayDates,
       workSchedule: {
         workingDays: workConfig.workingDays,
+        weekendDays: workConfig.weekendDays,
         dailyWorkingMinutes: workConfig.shift.dailyWorkingMinutes,
         shiftName: workConfig.shift.shiftName,
         startTime: workConfig.shift.startTime,

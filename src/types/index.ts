@@ -40,6 +40,7 @@ export interface HrmEmployeeRecord {
   employment_type: string;
   assigned_shift_id: string | null;
   working_days: number[] | null;
+  weekend_days?: number[] | null;
   schedule_start_time: string | null;
   schedule_end_time: string | null;
   schedule_break_minutes: number | null;
@@ -96,6 +97,7 @@ export interface SafeUser {
   is_active: boolean;
   last_login_at: string | null;
   created_at: string;
+  updated_at: string;
 }
 
 export interface JwtPayload {

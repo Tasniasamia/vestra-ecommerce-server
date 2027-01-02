@@ -21,6 +21,7 @@ export function toSafeUser(u: UserRecord): SafeUser {
     is_active: u.is_active,
     last_login_at: u.last_login_at,
     created_at: u.created_at,
+    updated_at: u.updated_at,
   };
 }
 
@@ -168,6 +169,10 @@ export const UserModel = {
   async listAll(filters: {
     role?: UserRole;
     search?: string;
+    is_verified?: boolean;
+    is_active?: boolean;
+    sort_by?: string;
+    sort_dir?: "asc" | "desc";
     page: number;
     limit: number;
   }): Promise<{ users: UserRecord[]; total: number }> {
@@ -179,14 +184,36 @@ export const UserModel = {
       conditions.push(`role = $${idx++}`);
       values.push(filters.role);
     }
-    if (filters.search) {
-      conditions.push(`(LOWER(full_name) LIKE LOWER($${idx}) OR LOWER(email) LIKE LOWER($${idx}))`);
-      values.push(`%${filters.search}%`);
+    if (typeof filters.is_verified === "boolean") {
+      conditions.push(`is_verified = $${idx++}`);
+      values.push(filters.is_verified);
+    }
+    if (typeof filters.is_active === "boolean") {
+      conditions.push(`is_active = $${idx++}`);
+      values.push(filters.is_active);
+    }
+    if (filters.search?.trim()) {
+      conditions.push(
+        `(LOWER(full_name) LIKE LOWER($${idx}) OR LOWER(email) LIKE LOWER($${idx}) OR COALESCE(phone, '') LIKE $${idx})`,
+      );
+      values.push(`%${filters.search.trim()}%`);
       idx++;
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const offset = (filters.page - 1) * filters.limit;
+    const sortMap: Record<string, string> = {
+      created_at: "created_at",
+      updated_at: "updated_at",
+      full_name: "full_name",
+      email: "email",
+      role: "role",
+      last_login_at: "last_login_at",
+      is_active: "is_active",
+      is_verified: "is_verified",
+    };
+    const sortCol = sortMap[filters.sort_by ?? "created_at"] ?? "created_at";
+    const sortDir = filters.sort_dir === "asc" ? "ASC" : "DESC";
 
     const countResult = await query<{ count: string }>(
       `SELECT COUNT(*)::text AS count FROM users ${where}`,
@@ -196,7 +223,7 @@ export const UserModel = {
 
     const { rows } = await query<UserRecord>(
       `SELECT * FROM users ${where}
-       ORDER BY created_at DESC
+       ORDER BY ${sortCol} ${sortDir} NULLS LAST, id ASC
        LIMIT $${idx++} OFFSET $${idx++}`,
       [...values, filters.limit, offset],
     );
